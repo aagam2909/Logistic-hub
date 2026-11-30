@@ -1,0 +1,24 @@
+backend/main.py
+  h_b6895d6280a977 872,878-879,881,905-975,983-988,1028,1041-1043
+frontend/src/pages/Finance.jsx
+  h_b6895d6280a977 6,52,109-124,252-255,262,266,364-369,445-448
+frontend/src/pages/TripDetails.jsx
+  h_b6895d6280a977 5,7,53-55,103-133,241-250,312-323,525
+frontend/src/pages/TripHistory.jsx
+  h_b6895d6280a977 7,63,86-98,193-196,198,202,514-517
+frontend/src/pages/Trips.jsx
+  h_b6895d6280a977 13,99,114-126,414-417,430,816-819
+frontend/src/utils/billCheck.js
+  h_b6895d6280a977 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "52b766b468915b5c0f96fc353a5d2a0d21928992",
+  "prompts": {},
+  "humans": {
+    "h_b6895d6280a977": {
+      "author": "aagam2909 <aagamjain1325@gmail.com>"
+    }
+  }
+}
