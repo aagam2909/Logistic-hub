@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import axios from 'axios';
 import { useReactToPrint } from 'react-to-print';
-import { Printer, ArrowLeft, Loader2, Receipt, FileText, PlusCircle, X, Trash2 } from 'lucide-react';
+import { Printer, ArrowLeft, Loader2, Receipt, FileText, PlusCircle, X, Trash2, Save } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
+import { checkBillNoDuplicate } from '../utils/billCheck';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -49,6 +50,9 @@ function TripDetails() {
   
   const [viewType, setViewType] = useState('receipt'); 
   const [localInvoiceNo, setLocalInvoiceNo] = useState('');
+  const [billNoError, setBillNoError] = useState('');
+  const [savingBillNo, setSavingBillNo] = useState(false);
+  const [billNoSavedMsg, setBillNoSavedMsg] = useState('');
   const [localBillDate, setLocalBillDate] = useState('');
   const [billPartyName, setBillPartyName] = useState('');
   const [billPartyGst, setBillPartyGst] = useState('');
@@ -95,6 +99,37 @@ function TripDetails() {
       .then(res => setPartyList(Array.isArray(res.data) ? res.data : []))
       .catch(() => {});
   }, [actualId]);
+
+  useEffect(() => {
+    if (!trip?.trip_id) return;
+    const timer = setTimeout(async () => {
+      const check = await checkBillNoDuplicate(API_BASE, localInvoiceNo, trip.trip_id);
+      setBillNoError(check.exists ? check.message : '');
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [localInvoiceNo, trip?.trip_id]);
+
+  const handleSaveBillNo = async () => {
+    if (!trip?.trip_id) return;
+    setBillNoSavedMsg('');
+    setSavingBillNo(true);
+    try {
+      const res = await axios.put(`${API_BASE}/finances/${trip.trip_id}/bill-no`, { bill_no: localInvoiceNo });
+      const saved = res.data?.bill_no || '';
+      setLocalInvoiceNo(saved);
+      setFinance(prev => ({ ...prev, bill_no: saved }));
+      setActiveCharges(prev => ({ ...prev, bill_no: !!saved }));
+      setBillNoError('');
+      setBillNoSavedMsg('Saved!');
+      setTimeout(() => setBillNoSavedMsg(''), 2500);
+    } catch (err) {
+      const msg = err.response?.data?.detail || 'Failed to save bill number.';
+      setBillNoError(msg);
+      alert(msg);
+    } finally {
+      setSavingBillNo(false);
+    }
+  };
 
   const fetchTripDetails = async () => {
     try {
@@ -203,9 +238,16 @@ function TripDetails() {
 
               {viewType === 'bill' && (
                   <>
-                      <div className="flex items-center gap-2 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-100">
-                          <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Invoice No:</label>
-                          <input type="text" placeholder="Leave blank" className="bg-white border border-blue-200 rounded px-2 py-1 text-sm font-bold text-blue-900 outline-none focus:border-blue-500 w-28" value={localInvoiceNo} onChange={(e) => setLocalInvoiceNo(e.target.value)} />
+                      <div className="flex flex-col gap-1">
+                          <div className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border ${billNoError ? 'bg-rose-50 border-rose-300' : 'bg-blue-50 border-blue-100'}`}>
+                              <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Invoice No:</label>
+                              <input type="text" placeholder="Leave blank" className={`bg-white border rounded px-2 py-1 text-sm font-bold outline-none w-28 ${billNoError ? 'border-rose-400 text-rose-700' : 'border-blue-200 text-blue-900 focus:border-blue-500'}`} value={localInvoiceNo} onChange={(e) => { setLocalInvoiceNo(e.target.value); setBillNoSavedMsg(''); }} />
+                              <button type="button" onClick={handleSaveBillNo} disabled={savingBillNo || !!billNoError} className="flex items-center gap-1 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white text-xs font-bold px-2.5 py-1 rounded cursor-pointer transition">
+                                  <Save className="h-3.5 w-3.5" /> {savingBillNo ? '...' : 'Save'}
+                              </button>
+                              {billNoSavedMsg && <span className="text-xs font-bold text-emerald-600">{billNoSavedMsg}</span>}
+                          </div>
+                          {billNoError && <span className="text-xs font-bold text-rose-600">{billNoError}</span>}
                       </div>
                       <div className="flex items-center gap-2 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-100">
                           <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Date:</label>
@@ -267,7 +309,18 @@ function TripDetails() {
                     </div>
 
                     <div className="flex justify-between items-center border-b border-gray-100 pb-2 mb-2"><span className="text-sm font-bold text-gray-900">GST (18%)</span>{finance.gst_enabled ? <span className="font-bold text-emerald-600">₹{finance.gst}</span> : <span className="text-gray-400">Unchecked</span>}</div>
-                    <div className="flex justify-between items-center border-b border-gray-100 pb-2"><span className="text-sm font-semibold text-gray-700">Bill Number</span>{activeCharges.bill_no ? <span className="font-bold text-blue-700">{finance.bill_no}</span> : <span className="text-gray-400">Excluded</span>}</div>
+                    <div className="border-b border-gray-100 pb-2">
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="text-sm font-semibold text-gray-700">Bill Number</span>
+                        <div className="flex items-center gap-1.5 print:hidden">
+                          <input type="text" placeholder="Enter bill no" className={`border p-1 rounded w-28 text-sm font-bold outline-none ${billNoError ? 'border-rose-400 text-rose-700 bg-rose-50' : 'border-gray-300 text-blue-700 focus:border-blue-500'}`} value={localInvoiceNo} onChange={(e) => { setLocalInvoiceNo(e.target.value); setBillNoSavedMsg(''); }} />
+                          <button type="button" onClick={handleSaveBillNo} disabled={savingBillNo || !!billNoError} className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white text-xs font-bold px-2 py-1 rounded cursor-pointer transition">{savingBillNo ? '...' : 'Save'}</button>
+                        </div>
+                        <span className="hidden print:inline font-bold text-blue-700">{finance.bill_no || 'Excluded'}</span>
+                      </div>
+                      {billNoError && <p className="text-xs font-bold text-rose-600 mt-1 text-right print:hidden">{billNoError}</p>}
+                      {billNoSavedMsg && <p className="text-xs font-bold text-emerald-600 mt-1 text-right print:hidden">{billNoSavedMsg}</p>}
+                    </div>
                   </div>
 
                   <div>
@@ -469,7 +522,7 @@ function TripDetails() {
                       <div className="w-[40%] text-[13px] font-bold">
                           <div className="border-b border-black p-2 flex justify-between">
                               <span>Invoice No.:</span>
-                              <span>{finance.bill_no || localInvoiceNo}</span>
+                              <span>{localInvoiceNo || finance.bill_no}</span>
                           </div>
                           <div className="border-b border-black p-2 flex justify-between">
                               <span>Billing Date:</span>

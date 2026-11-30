@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useReactToPrint } from 'react-to-print';
 import { Printer, Search, FileText, Receipt, Loader2, Plus, Trash2, PlusCircle, X, Save } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog'; 
+import { checkBillNoDuplicate } from '../utils/billCheck';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -48,6 +49,7 @@ function Finance() {
   
   const [viewType, setViewType] = useState('receipt'); 
   const [localInvoiceNo, setLocalInvoiceNo] = useState('');
+  const [billNoError, setBillNoError] = useState('');
   const [localBillDate, setLocalBillDate] = useState(new Date().toISOString().split('T')[0]);
   const [billPartyName, setBillPartyName] = useState('');
   const [billPartyGst, setBillPartyGst] = useState('');
@@ -103,6 +105,22 @@ function Finance() {
       .then(res => setPartyList(Array.isArray(res.data) ? res.data : []))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!trip?.trip_id) {
+      setBillNoError('');
+      return;
+    }
+    if (!activeCharges.bill_no) {
+      setBillNoError('');
+      return;
+    }
+    const timer = setTimeout(async () => {
+      const check = await checkBillNoDuplicate(API_BASE, finance.bill_no, trip.trip_id);
+      setBillNoError(check.exists ? check.message : '');
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [finance.bill_no, activeCharges.bill_no, trip?.trip_id]);
 
   const handleSearch = async () => {
     if (!trackingNumber.trim()) return;
@@ -231,17 +249,21 @@ function Finance() {
   };
 
   const handleSaveFinance = async () => {
+    if (billNoError) {
+      alert(billNoError);
+      return;
+    }
     try {
       await axios.post(`${API_BASE}/finances/calculate`, { 
         ...finance, 
         loading_charge: activeCharges.loading ? finance.loading_charge : 0, 
         holding_charge: activeCharges.holding ? finance.holding_charge : 0, 
         gst: finance.gst_enabled ? finance.gst : 0, 
-        bill_no: activeCharges.bill_no ? finance.bill_no : (finance.bill_no || ''), 
+        bill_no: activeCharges.bill_no ? finance.bill_no : '', 
         trip_id: trip.trip_id 
       });
       alert("Ledger Saved!"); 
-    } catch (err) { alert("Error saving finance."); }
+    } catch (err) { alert(err.response?.data?.detail || "Error saving finance."); }
   };
 
   // --- FINANCIAL CALCULATIONS & SYNC ---
@@ -339,9 +361,12 @@ function Finance() {
 
                   {viewType === 'bill' && (
                       <>
-                          <div className="flex items-center gap-2 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-100">
-                              <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Invoice No:</label>
-                              <input type="text" placeholder="Leave blank" className="bg-white border border-blue-200 rounded px-2 py-1 text-sm font-bold text-blue-900 outline-none focus:border-blue-500 w-28" value={finance.bill_no} onChange={(e) => handleFinanceChange('bill_no', e.target.value)} />
+                          <div className="flex flex-col gap-1">
+                              <div className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border ${billNoError ? 'bg-rose-50 border-rose-300' : 'bg-blue-50 border-blue-100'}`}>
+                                  <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Invoice No:</label>
+                                  <input type="text" placeholder="Leave blank" className={`bg-white border rounded px-2 py-1 text-sm font-bold outline-none w-28 ${billNoError ? 'border-rose-400 text-rose-700' : 'border-blue-200 text-blue-900 focus:border-blue-500'}`} value={finance.bill_no} onChange={(e) => { const v = e.target.value; setActiveCharges(prev => ({ ...prev, bill_no: !!v.trim() })); handleFinanceChange('bill_no', v); }} />
+                              </div>
+                              {billNoError && <span className="text-xs font-bold text-rose-600">{billNoError}</span>}
                           </div>
                           <div className="flex items-center gap-2 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-100">
                               <label className="font-bold text-blue-900 text-sm whitespace-nowrap">Date:</label>
@@ -417,7 +442,10 @@ function Finance() {
                         </div>
 
                         <div className="flex justify-between items-center border-b border-gray-100 pb-2 mb-2 bg-slate-50/50 print:bg-transparent px-1 rounded"><label className="flex items-center gap-2 text-sm font-bold text-gray-900 cursor-pointer"><input type="checkbox" checked={finance.gst_enabled} onChange={e => handleFinanceChange('gst_enabled', e.target.checked)} className="rounded text-emerald-600 print:hidden" /> GST (18%)</label>{finance.gst_enabled ? <input className="border p-1.5 rounded w-32 text-right font-bold print:border-0 print:p-0 print:bg-transparent text-emerald-600" type="number" value={finance.gst} onChange={e => handleFinanceChange('gst', e.target.value)} /> : <span className="w-32 text-right text-gray-400 print:hidden">Unchecked</span>}</div>
-                        <div className="flex justify-between items-center border-b border-gray-100 pb-2"><label className="flex items-center gap-2 text-sm font-semibold text-gray-700 cursor-pointer"><input type="checkbox" checked={activeCharges.bill_no} onChange={() => toggleCharge('bill_no')} className="rounded print:hidden" /> Bill Number</label>{activeCharges.bill_no ? <input className="border p-1.5 rounded w-32 font-bold text-blue-700 print:hidden" type="text" value={finance.bill_no} onChange={e => handleFinanceChange('bill_no', e.target.value)} /> : <span className="w-32 text-right text-gray-400 print:hidden">Excluded</span>}</div>
+                        <div className="border-b border-gray-100 pb-2">
+                          <div className="flex justify-between items-center"><label className="flex items-center gap-2 text-sm font-semibold text-gray-700 cursor-pointer"><input type="checkbox" checked={activeCharges.bill_no} onChange={() => toggleCharge('bill_no')} className="rounded print:hidden" /> Bill Number</label>{activeCharges.bill_no ? <input className={`border p-1.5 rounded w-32 font-bold print:hidden ${billNoError ? 'border-rose-400 text-rose-700 bg-rose-50' : 'text-blue-700'}`} type="text" value={finance.bill_no} onChange={e => handleFinanceChange('bill_no', e.target.value)} /> : <span className="w-32 text-right text-gray-400 print:hidden">Excluded</span>}</div>
+                          {billNoError && activeCharges.bill_no && <p className="text-xs font-bold text-rose-600 mt-1 text-right print:hidden">{billNoError}</p>}
+                        </div>
                       </div>
 
                       <div>

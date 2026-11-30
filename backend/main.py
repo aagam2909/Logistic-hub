@@ -869,14 +869,16 @@ def get_trip_details(trip_id: int):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, 
+        SELECT t.*, a.mileage,
                f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
                f.advance_details, f.fastag_details, f.driver_hisaab_entries, f.finance_remarks,
                f.loading_charge, f.holding_charge, f.gst, f.tds, f.extra_deduction,
-               f.gst_enabled, f.bill_no, f.bank_account, f.unloading_date AS finance_unloading_date
+               f.gst_enabled, f.include_loading_in_gst, f.include_holding_in_gst, f.amount_cleared,
+               f.bill_no, f.bank_account, f.unloading_date AS finance_unloading_date
         FROM trips t 
+        LEFT JOIN assets a ON t.vehicle_number = a.vehicle_number
         LEFT JOIN trip_finances f ON t.trip_id = f.trip_id 
         WHERE t.trip_id = %s;
     """, (trip_id,))
@@ -900,6 +902,77 @@ def get_trip_details(trip_id: int):
     res['fuel_analytics'] = fuel_data
     return res
 
+def find_duplicate_bill_no(cursor, bill_no: str, exclude_trip_id: Optional[int] = None):
+    clean_bill = str(bill_no or '').strip()
+    if not clean_bill:
+        return None
+    cursor.execute("""
+        SELECT f.trip_id, t.tracking_number, t.vehicle_number
+        FROM trip_finances f
+        LEFT JOIN trips t ON f.trip_id = t.trip_id
+        WHERE TRIM(COALESCE(f.bill_no, '')) != ''
+          AND LOWER(TRIM(f.bill_no)) = LOWER(%s)
+          AND (%s IS NULL OR f.trip_id != %s)
+        LIMIT 1;
+    """, (clean_bill, exclude_trip_id, exclude_trip_id))
+    return cursor.fetchone()
+
+@app.get("/finances/check-bill-no")
+def check_bill_no(bill_no: str = "", trip_id: Optional[int] = None):
+    clean_bill = str(bill_no or '').strip()
+    if not clean_bill:
+        return {"exists": False}
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        dup = find_duplicate_bill_no(cursor, clean_bill, exclude_trip_id=trip_id)
+        if dup:
+            trip_ref = dup[1] or f"Trip #{dup[0]}"
+            return {
+                "exists": True,
+                "trip_id": dup[0],
+                "tracking_number": dup[1],
+                "vehicle_number": dup[2],
+                "message": f"Bill number '{clean_bill}' already exists (used in {trip_ref})."
+            }
+        return {"exists": False}
+    finally:
+        cursor.close()
+        conn.close()
+
+@app.put("/finances/{trip_id}/bill-no")
+def update_bill_no(trip_id: int, data: dict, request: Request):
+    current_user = get_current_user(request)
+    clean_bill = str(data.get('bill_no') or '').strip()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        dup = find_duplicate_bill_no(cursor, clean_bill, exclude_trip_id=trip_id)
+        if dup:
+            trip_ref = dup[1] or f"Trip #{dup[0]}"
+            raise HTTPException(status_code=400, detail=f"Bill number '{clean_bill}' already exists (used in {trip_ref}).")
+
+        cursor.execute("UPDATE trip_finances SET bill_no = %s WHERE trip_id = %s RETURNING trip_id;", (clean_bill, trip_id))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Trip finance record not found")
+
+        try:
+            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Bill Number Updated", f"Trip {trip_id} bill_no set to '{clean_bill or 'BLANK'}'", current_user))
+        except Exception:
+            cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Bill Number Updated", f"Trip {trip_id} bill_no set to '{clean_bill or 'BLANK'}'"))
+
+        conn.commit()
+        return {"status": "Success", "bill_no": clean_bill}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
 @app.post("/finances/calculate")
 def calculate_finance(data: dict, request: Request):
     current_user = get_current_user(request)
@@ -907,6 +980,12 @@ def calculate_finance(data: dict, request: Request):
     cursor = conn.cursor()
     try:
         trip_id = data.get('trip_id')
+        clean_bill = str(data.get('bill_no') or '').strip()
+        dup = find_duplicate_bill_no(cursor, clean_bill, exclude_trip_id=trip_id)
+        if dup:
+            trip_ref = dup[1] or f"Trip #{dup[0]}"
+            raise HTTPException(status_code=400, detail=f"Bill number '{clean_bill}' already exists (used in {trip_ref}).")
+
         freight = safe_float(data.get('freight_amount'))
         tds = safe_float(data.get('tds'))
         loading = safe_float(data.get('loading_charge'))
@@ -946,7 +1025,7 @@ def calculate_finance(data: dict, request: Request):
             loading, gst, holding, extra, total_km, 
             total_km * 3.5, total_km * 1.0, total_km * 4.5, 
             json.dumps(advances), json.dumps(fastag_det), fastag_est, 
-            data.get('bill_no', ''), diesel_needed, data.get('bank_account', ''), 
+            clean_bill, diesel_needed, data.get('bank_account', ''), 
             gst_en, bool(data.get('include_loading_in_gst', False)), bool(data.get('include_holding_in_gst', False)), 
             trip_id
         ))
@@ -959,6 +1038,9 @@ def calculate_finance(data: dict, request: Request):
         
         conn.commit()
         return {"status": "Success"}
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
