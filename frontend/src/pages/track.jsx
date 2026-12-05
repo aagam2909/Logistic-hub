@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useReactToPrint } from 'react-to-print';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
 import { Search, MapPin, Truck, Navigation, AlertCircle, Loader2, Droplet, ShieldAlert, BadgeInfo, Printer } from 'lucide-react';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
@@ -15,6 +16,20 @@ L.Icon.Default.mergeOptions({
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
+function MapUpdater({ lat, lng }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0) {
+      map.setView([lat, lng], 13);
+      const timer = setTimeout(() => {
+        map.invalidateSize();
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [lat, lng, map]);
+  return null;
+}
+
 function Track() {
   const [activeTrips, setActiveTrips] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -24,7 +39,15 @@ function Track() {
   const [currentAddress, setCurrentAddress] = useState('');
 
   const printRef = useRef();
-  const handlePrint = useReactToPrint({ contentRef: printRef, documentTitle: "Trip_Tracking_Report" });
+  const handlePrint = useReactToPrint({
+    contentRef: printRef,
+    documentTitle: "Trip_Tracking_Report",
+    pageStyle: A4_PRINT_PAGE_STYLE
+  });
+
+  const parsedLat = parseFloat(tripDetails?.telemetry?.lat);
+  const parsedLng = parseFloat(tripDetails?.telemetry?.lng);
+  const hasValidCoords = !isNaN(parsedLat) && !isNaN(parsedLng) && parsedLat !== 0 && parsedLng !== 0;
 
   useEffect(() => {
     fetchActiveTrips();
@@ -32,10 +55,10 @@ function Track() {
 
   // 🌟 Address Fetcher (Reverse Geocoding)
   useEffect(() => {
-    if (tripDetails?.telemetry?.lat && tripDetails?.telemetry?.lng) {
+    if (hasValidCoords) {
       const fetchAddress = async () => {
         try {
-          const res = await axios.get(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${tripDetails.telemetry.lat}&lon=${tripDetails.telemetry.lng}`, { headers: { 'Accept-Language': 'en' }});
+          const res = await axios.get(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${parsedLat}&lon=${parsedLng}`, { headers: { 'Accept-Language': 'en' }});
           setCurrentAddress(res.data.display_name || "Address not found");
         } catch (e) {
           setCurrentAddress("Location service unavailable");
@@ -45,7 +68,7 @@ function Track() {
     } else {
       setCurrentAddress('');
     }
-  }, [tripDetails]);
+  }, [tripDetails, hasValidCoords, parsedLat, parsedLng]);
 
   const fetchActiveTrips = async () => {
     try {
@@ -145,10 +168,10 @@ function Track() {
               <span className="text-sm text-gray-500 mt-1">Fetching live Taabi telemetry & Fuel Analytics</span>
            </div>
         ) : tripDetails ? (
-          <div ref={printRef} className="space-y-6 animate-in fade-in zoom-in-95 duration-300 print:p-8">
+          <div ref={printRef} className="print-sheet-container space-y-6 animate-in fade-in zoom-in-95 duration-300 print:p-0">
             
             {/* Header Box + Print Button */}
-            <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 flex flex-col md:flex-row justify-between items-start md:items-center print:border-none print:shadow-none print:border-b-2 print:border-slate-900 print:rounded-none">
+            <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 flex flex-col md:flex-row justify-between items-start md:items-center print:border-none print:shadow-none print:border-b-2 print:border-slate-900 print:rounded-none break-inside-avoid">
                <div>
                   <h2 className="text-2xl font-black text-slate-800 flex items-center gap-2">
                      {tripDetails.vehicle_number}
@@ -254,11 +277,12 @@ function Track() {
             {/* Map Area */}
             <div className="bg-white p-5 rounded-2xl shadow-sm border border-gray-200 print:hidden">
               <h3 className="font-bold mb-4 text-gray-800 flex items-center gap-2">Geospatial Tracking</h3>
-              {tripDetails.telemetry?.lat ? (
+              {hasValidCoords ? (
                 <div style={{ height: "450px", width: "100%" }} className="overflow-hidden rounded-xl border border-gray-200 shadow-inner z-0 relative">
-                  <MapContainer center={[tripDetails.telemetry.lat, tripDetails.telemetry.lng]} zoom={13} style={{ height: "100%", width: "100%", zIndex: 0 }}>
+                  <MapContainer center={[parsedLat, parsedLng]} zoom={13} style={{ height: "100%", width: "100%", zIndex: 0 }}>
+                    <MapUpdater lat={parsedLat} lng={parsedLng} />
                     <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-                    <Marker position={[tripDetails.telemetry.lat, tripDetails.telemetry.lng]}>
+                    <Marker position={[parsedLat, parsedLng]}>
                       <Popup>
                           <div className="font-black text-slate-900">{tripDetails.vehicle_number}</div>
                           <div className="text-xs text-emerald-600 font-bold mt-1">Status: {tripDetails.telemetry?.status}</div>
@@ -277,7 +301,7 @@ function Track() {
             </div>
             
             {/* Print Footer Signature Blocks */}
-            <div className="hidden print:flex justify-between mt-12 pt-8">
+            <div className="hidden print:flex justify-between mt-12 pt-8 break-inside-avoid">
                <div className="border-t-2 border-slate-800 w-48 text-center pt-2 font-bold text-sm text-slate-800">Dispatch Manager</div>
                <div className="border-t-2 border-slate-800 w-48 text-center pt-2 font-bold text-sm text-slate-800">Authorized Signatory</div>
             </div>

@@ -6,6 +6,7 @@ import {
   Plus, CheckSquare
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -28,7 +29,12 @@ const TRACKING_STATUSES = [
   "RUNNING",
   "EMPTY RUN",
   "UNDERMENT",
-  "WAIT FOR LOAD"
+  "WAIT FOR LOAD",
+  "VILLAGE",
+  "OFFICE",
+  "LOADED",
+  "WOD",
+  "HALTED"
 ];
 
 function formatDate(dateStr) {
@@ -85,6 +91,11 @@ function Trips() {
     isOpen: false, trip_id: null, vehicle_number: '', tracking_location: '', tracking_status: 'RUNNING'
   });
 
+  const [inlineLocations, setInlineLocations] = useState({});
+  const [inlineStatuses, setInlineStatuses] = useState({});
+  const [savingTrackingId, setSavingTrackingId] = useState(null);
+  const [savedTrackingId, setSavedTrackingId] = useState(null);
+
   // Driver Hisaab State for Modal
   const [hisaabEntries, setHisaabEntries] = useState([]);
   const [hAmount, setHAmount] = useState('');
@@ -105,7 +116,7 @@ function Trips() {
   });
   
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef });
+  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
 
   useEffect(() => { 
     fetchAllData();
@@ -317,6 +328,32 @@ function Trips() {
       fetchTrips();
     } catch (err) {
       alert("Failed to update tracking.");
+    }
+  };
+
+  const saveInlineTracking = async (trip, overrideLoc, overrideStatus) => {
+    const nextLoc = (overrideLoc !== undefined ? overrideLoc : (inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.source_city ?? '')).toUpperCase().trim();
+    const nextStatus = overrideStatus !== undefined ? overrideStatus : (inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'RUNNING');
+    setSavingTrackingId(trip.trip_id);
+    try {
+      await axios.put(`${API_BASE}/trips/${trip.trip_id}/tracking`, {
+        tracking_location: nextLoc,
+        tracking_status: nextStatus
+      });
+      setTrips(prev => prev.map(t => t.trip_id === trip.trip_id ? {
+        ...t,
+        tracking_location: nextLoc,
+        tracking_status: nextStatus,
+        location_source: 'MANUAL'
+      } : t));
+      setSavedTrackingId(trip.trip_id);
+      setTimeout(() => {
+        setSavedTrackingId(curr => (curr === trip.trip_id ? null : curr));
+      }, 2000);
+    } catch (err) {
+      alert("Failed to save morning location.");
+    } finally {
+      setSavingTrackingId(null);
     }
   };
 
@@ -649,16 +686,70 @@ function Trips() {
                     </td>
 
                     <td className="p-4">
-                      <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-lg inline-flex flex-col gap-1 w-full max-w-[240px]">
-                          <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider">Status</span>
-                              <span className="text-xs font-black text-slate-800">{trip.tracking_status || 'RUNNING'}</span>
+                      <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl flex flex-col gap-1.5 w-full min-w-[230px] max-w-[270px]">
+                          <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider">M_Location</span>
+                                {trip.location_source === 'GPS' ? (
+                                  <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded uppercase">Live GPS</span>
+                                ) : (
+                                  <span className="text-[9px] font-extrabold bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded uppercase">Manual</span>
+                                )}
+                              </div>
+                              <select
+                                value={inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'RUNNING'}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setInlineStatuses(prev => ({ ...prev, [trip.trip_id]: val }));
+                                  saveInlineTracking(trip, undefined, val);
+                                }}
+                                className="text-[11px] font-black text-slate-800 bg-white/80 border border-amber-300 rounded px-1.5 py-0.5 outline-none focus:ring-1 focus:ring-amber-400 cursor-pointer"
+                              >
+                                {TRACKING_STATUSES.map(st => (
+                                  <option key={st} value={st}>{st}</option>
+                                ))}
+                              </select>
                           </div>
-                          <div className="flex items-center gap-1 text-xs font-bold text-slate-700">
-                              <MapPin className="h-4 w-4 text-rose-500 shrink-0"/> 
-                              <span className="truncate" title={trip.tracking_location || trip.source_city}>
-                                {trip.tracking_location || trip.source_city || 'Location Unknown'}
-                              </span>
+                          <div className="flex items-center gap-1.5">
+                              <MapPin className="h-4 w-4 text-rose-500 shrink-0" />
+                              <input
+                                type="text"
+                                value={inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.source_city ?? ''}
+                                onChange={(e) => setInlineLocations(prev => ({ ...prev, [trip.trip_id]: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    saveInlineTracking(trip);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const draft = inlineLocations[trip.trip_id];
+                                  if (draft !== undefined && draft.trim().toUpperCase() !== (trip.tracking_location || '').trim().toUpperCase()) {
+                                    saveInlineTracking(trip);
+                                  }
+                                }}
+                                placeholder="Type morning location..."
+                                className="w-full bg-white border border-amber-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 uppercase placeholder:normal-case placeholder:font-normal focus:ring-2 focus:ring-amber-300 outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => saveInlineTracking(trip)}
+                                disabled={savingTrackingId === trip.trip_id}
+                                title="Save Morning Location"
+                                className={`p-1.5 rounded-lg border transition shrink-0 cursor-pointer ${
+                                  savedTrackingId === trip.trip_id
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-white hover:bg-amber-100 text-amber-800 border-amber-300'
+                                }`}
+                              >
+                                {savingTrackingId === trip.trip_id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : savedTrackingId === trip.trip_id ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Save className="h-3.5 w-3.5" />
+                                )}
+                              </button>
                           </div>
                       </div>
                     </td>
@@ -763,8 +854,8 @@ function Trips() {
                <button onClick={() => setReceiptModal({isOpen: false, trip: null})} className="p-2 hover:bg-gray-200 rounded-lg text-gray-500 transition cursor-pointer"><X className="h-5 w-5" /></button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 bg-gray-100">
-               <div ref={receiptRef} className="bg-white p-10 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-3xl">
+            <div className="flex-1 overflow-y-auto p-6 bg-gray-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
+               <div ref={receiptRef} className="print-sheet-container bg-white p-10 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-3xl print:p-0 print:border-none print:shadow-none">
                   <div className="border-b-2 border-slate-900 pb-6 mb-8 flex justify-between items-end">
                       <div><h1 className="text-3xl font-extrabold text-slate-900 tracking-tight">{currentComp.name}</h1><p className="text-gray-500 mt-1 font-medium text-sm">Logistics & Transportation Services</p></div>
                       <div className="text-right"><h2 className="text-xl font-bold text-gray-800">FREIGHT RECEIPT</h2><p className="text-sm font-semibold text-gray-500 mt-1">TRK: {receiptModal.trip.tracking_number}</p>{activeCharges.bill_no && finance.bill_no && (<p className="text-sm font-bold text-blue-700 mt-1 uppercase tracking-wide">BILL NO: {finance.bill_no}</p>)}</div>

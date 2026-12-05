@@ -19,8 +19,8 @@ from typing import Optional, List
 from vendor_reconcile import parse_vendor_file
 
 load_dotenv()
-TAABI_API_KEY = os.getenv("TAABI_API_KEY")
-GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY")
+TAABI_API_KEY = (os.getenv("TAABI_API_KEY") or "").strip()
+GOOGLE_MAPS_API_KEY = (os.getenv("GOOGLE_MAPS_API_KEY") or "").strip()
 
 app = FastAPI(title="Jain Freight Carrier")
 
@@ -58,7 +58,7 @@ def clean_vehicle(v):
     cleaned = re.sub(r'[^A-Za-z0-9]', '', str(v)).upper()
     return cleaned if len(cleaned) >= 4 else None
 
-# 🌟 STRICT 4-DIGIT MATCHING
+# STRICT 4-DIGIT MATCHING
 def is_vehicle_match(sheet_veh, db_veh):
     s = clean_vehicle(sheet_veh)
     d = clean_vehicle(db_veh)
@@ -159,45 +159,130 @@ class DriverHisaabItem(BaseModel):
     employee: Optional[str] = ""
 
 def reverse_geocode(lat, lng):
-    if not lat or not lng or not GOOGLE_MAPS_API_KEY:
-        return f"Lat: {lat}, Lng: {lng}"
+    if not lat or not lng:
+        return ""
+    if GOOGLE_MAPS_API_KEY:
+        try:
+            url = f"https://maps.googleapis.com/maps/api/geocode/json?latlng={lat},{lng}&key={GOOGLE_MAPS_API_KEY}"
+            response = requests.get(url, timeout=5).json()
+            if response.get('status') == 'OK' and response.get('results'):
+                return response['results'][0]['formatted_address']
+            else:
+                print(f"Google Maps Geocoding Error: {response.get('status')} - {response.get('error_message')}")
+        except Exception as e:
+            print(f"Google Maps Geocoding Exception: {e}")
     try:
-        url = f"https://maps.googleapis.com/maps/api/geocode/json?latlng={lat},{lng}&key={GOOGLE_MAPS_API_KEY}"
-        response = requests.get(url, timeout=5).json()
-        if response.get('status') == 'OK':
-            return response['results'][0]['formatted_address']
+        nom_url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}"
+        nom_res = requests.get(nom_url, headers={"User-Agent": "JFC-Logistics-Hub/1.0", "Accept-Language": "en"}, timeout=5).json()
+        if nom_res.get("display_name"):
+            return nom_res["display_name"]
     except Exception as e:
-        print(f"Geocoding Error: {e}")
+        print(f"Nominatim Geocoding Exception: {e}")
     return f"Lat: {lat}, Lng: {lng}"
 
-def get_taabi_live_data(vehicle_number):
-    url = "https://dev-api-dtwin.taabi.ai/graphql"
-    query = "query getAllDeviceLocations($configs: Configs) { devices: getAllDeviceLocations(configs: $configs) { vehicleNumber, speed, haltStatus, latitude, longitude, fuelValueLtrs, adblue_level } }"
-    payload = {"query": query, "variables": {"configs": {}}}
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TAABI_API_KEY}"}
+def _parse_taabi_coord(val):
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=15)
-        devices = response.json().get("data", {}).get("devices", [])
-        db_clean = str(vehicle_number).replace("-", "").replace(" ", "").upper()
+        if val is None or val == "":
+            return None
+        f = float(val)
+        return f if f != 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+def _extract_last4_digits(vehicle_number):
+    digits = re.sub(r'\D', '', str(vehicle_number or ''))
+    return digits[-4:] if len(digits) >= 4 else ""
+
+def _find_in_bulk_map(bulk_map, vehicle_number):
+    if not bulk_map or not vehicle_number:
+        return None
+    clean_vn = re.sub(r'[^A-Za-z0-9]', '', str(vehicle_number)).upper()
+    if clean_vn in bulk_map:
+        return bulk_map[clean_vn]
+    for api_clean, data in bulk_map.items():
+        if clean_vn and (clean_vn in api_clean or api_clean in clean_vn):
+            return data
+    db_last4 = _extract_last4_digits(vehicle_number)
+    if db_last4:
+        for api_clean, data in bulk_map.items():
+            if _extract_last4_digits(api_clean) == db_last4:
+                return data
+    return None
+
+def _taabi_graphql_post(query: str, variables: dict, timeout: int = 15):
+    if not TAABI_API_KEY:
+        print("TAABI ERROR: TAABI_API_KEY is missing in .env / environment variables.")
+        return {}
+    url = "https://dev-api-dtwin.taabi.ai/graphql"
+    payload = {"query": query, "variables": variables}
+    auth_header = TAABI_API_KEY if TAABI_API_KEY.lower().startswith("bearer ") else f"Bearer {TAABI_API_KEY}"
+    headers = {"Content-Type": "application/json", "Authorization": auth_header}
+    
+    response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    if response.status_code in (401, 403):
+        # Retry with raw token in case Taabi expects raw token without 'Bearer '
+        headers["Authorization"] = TAABI_API_KEY.replace("Bearer ", "").replace("bearer ", "")
+        response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    return response.json()
+
+def get_taabi_live_data(vehicle_number):
+    if not TAABI_API_KEY:
+        return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "API Key Missing", "location": ""}
+
+    query = "query getAllDeviceLocations($configs: Configs) { devices: getAllDeviceLocations(configs: $configs) { vehicleNumber, speed, haltStatus, latitude, longitude, fuelValueLtrs, adblue_level } }"
+    try:
+        resp_json = _taabi_graphql_post(query, {"configs": {}}, timeout=15)
+        if resp_json.get("errors"):
+            errs = resp_json.get("errors")
+            print(f"Taabi Live Data GraphQL Errors ({vehicle_number}): {errs}")
+            err_msg = str(errs[0].get("message", "Taabi API Error")) if isinstance(errs, list) and errs else str(errs)
+            if "UNAUTHENTICATED" in err_msg.upper() or response.status_code in (400, 401, 403):
+                return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "GPS Auth Error (Refresh Taabi Key)", "location": "", "error": err_msg}
+        devices = (resp_json.get("data") or {}).get("devices") or []
+        if not devices:
+            print(f"Taabi Warning: 0 devices returned for {vehicle_number}. Raw response: {str(resp_json)[:300]}")
+
+        db_clean = re.sub(r'[^A-Za-z0-9]', '', str(vehicle_number or "")).upper()
+        db_last4 = _extract_last4_digits(vehicle_number)
+
+        matched_dev = None
         for dev in devices:
-            api_clean = str(dev['vehicleNumber']).replace("-", "").replace(" ", "").upper()
-            if db_clean in api_clean or api_clean in db_clean:
-                lat = dev.get('latitude')
-                lng = dev.get('longitude')
-                loc_str = reverse_geocode(lat, lng) if lat and lng else ""
-                return {
-                    "internal_id": dev.get('vehicleNumber', vehicle_number),
-                    "speed": dev['speed'], "lat": lat, "lng": lng,
-                    "fuel_level": dev.get('fuelValueLtrs', 'N/A'), "urea_level": dev.get('adblue_level', 'N/A'),
-                    "status": "Halted" if dev['haltStatus'] else "Moving",
-                    "location": loc_str 
-                }
-        return {"internal_id": vehicle_number, "speed": 0, "fuel_level": "N/A", "urea_level": "N/A", "status": "Not Found", "location": ""}
-    except Exception:
-        return {"internal_id": vehicle_number, "speed": 0, "fuel_level": "N/A", "urea_level": "N/A", "status": "Offline", "location": ""}
+            api_clean = re.sub(r'[^A-Za-z0-9]', '', str(dev.get('vehicleNumber') or dev.get('vehicle_number') or '')).upper()
+            if db_clean and (db_clean == api_clean or db_clean in api_clean or api_clean in db_clean):
+                matched_dev = dev
+                break
+
+        if not matched_dev and db_last4:
+            for dev in devices:
+                api_last4 = _extract_last4_digits(dev.get('vehicleNumber') or dev.get('vehicle_number') or '')
+                if api_last4 and db_last4 == api_last4:
+                    matched_dev = dev
+                    break
+
+        if matched_dev:
+            lat = _parse_taabi_coord(matched_dev.get('latitude') if matched_dev.get('latitude') is not None else matched_dev.get('lat'))
+            lng = _parse_taabi_coord(matched_dev.get('longitude') if matched_dev.get('longitude') is not None else matched_dev.get('lng'))
+            has_coords = lat is not None and lng is not None and lat != 0.0 and lng != 0.0
+            loc_str = reverse_geocode(lat, lng) if has_coords else ""
+            return {
+                "internal_id": matched_dev.get('vehicleNumber') or matched_dev.get('vehicle_number') or vehicle_number,
+                "speed": matched_dev.get('speed') or 0,
+                "lat": lat if has_coords else None,
+                "lng": lng if has_coords else None,
+                "fuel_level": matched_dev.get('fuelValueLtrs') if matched_dev.get('fuelValueLtrs') is not None else 'N/A',
+                "urea_level": matched_dev.get('adblue_level') if matched_dev.get('adblue_level') is not None else 'N/A',
+                "status": "Halted" if matched_dev.get('haltStatus') else "Moving",
+                "location": loc_str
+            }
+        print(f"Taabi Match Miss: {vehicle_number} not matched among {len(devices)} devices.")
+        return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "Not Found", "location": ""}
+    except Exception as e:
+        print(f"Taabi Live Data Error ({vehicle_number}): {e}")
+        return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "Offline", "location": ""}
 
 def get_taabi_yesterday_distance(internal_device_id: str):
-    url = "https://dev-api-dtwin.taabi.ai/graphql"
+    if not TAABI_API_KEY:
+        return 0
     try:
         ist = timezone(timedelta(hours=5, minutes=30))
         now_ist = datetime.now(ist)
@@ -213,19 +298,15 @@ def get_taabi_yesterday_distance(internal_device_id: str):
             }
         }"""
         
-        payload = {
-            "query": query,
-            "variables": { 
-                "uniqueid": str(internal_device_id).strip(), 
-                "fromTime": from_time, 
-                "toTime": to_time, 
-                "timezone": "Asia/Kolkata", 
-                "isEstimatedLoss": False 
-            }
+        variables = { 
+            "uniqueid": str(internal_device_id).strip(), 
+            "fromTime": from_time, 
+            "toTime": to_time, 
+            "timezone": "Asia/Kolkata", 
+            "isEstimatedLoss": False 
         }
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TAABI_API_KEY}"}
-        response = requests.post(url, json=payload, headers=headers, timeout=10)
-        data = response.json().get("data", {})
+        resp_json = _taabi_graphql_post(query, variables, timeout=10)
+        data = resp_json.get("data") or {}
         if data and data.get("getFuelData"):
             return data["getFuelData"].get("distance", 0)
         return 0
@@ -234,43 +315,48 @@ def get_taabi_yesterday_distance(internal_device_id: str):
         return 0
         
 def get_taabi_fuel_analytics(internal_device_id: str, start_date, end_date):
-    url = "https://dev-api-dtwin.taabi.ai/graphql"
+    if not TAABI_API_KEY:
+        return {}
     try:
-        if isinstance(start_date, date):
-            from_time = int(datetime.combine(start_date, datetime.min.time()).timestamp())
+        if isinstance(start_date, datetime):
+            from_time = int(start_date.timestamp() * 1000)
+        elif isinstance(start_date, date):
+            from_time = int(datetime.combine(start_date, datetime.min.time()).timestamp() * 1000)
         elif isinstance(start_date, str):
-            from_time = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
+            from_time = int(datetime.strptime(start_date[:10], "%Y-%m-%d").timestamp() * 1000)
         else:
-            from_time = int(time.time()) - (86400 * 7)
+            from_time = int((time.time() - (86400 * 7)) * 1000)
 
-        if end_date and isinstance(end_date, date):
-            to_time = int(datetime.combine(end_date, datetime.max.time()).timestamp())
+        if end_date and isinstance(end_date, datetime):
+            to_time = int(end_date.timestamp() * 1000)
+        elif end_date and isinstance(end_date, date):
+            to_time = int(datetime.combine(end_date, datetime.max.time()).timestamp() * 1000)
         elif end_date and isinstance(end_date, str):
-            to_time = int(datetime.strptime(end_date, "%Y-%m-%d").timestamp())
+            to_time = int(datetime.combine(datetime.strptime(end_date[:10], "%Y-%m-%d"), datetime.max.time()).timestamp() * 1000)
         else:
-            to_time = int(time.time())
+            to_time = int(time.time() * 1000)
 
-        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Int!, $toTime: Int!, $timezone: String, $isEstimatedLoss: Boolean) {
+        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Long!, $toTime: Long!, $timezone: String, $isEstimatedLoss: Boolean) {
             getFuelData: getFuelDataV3(uniqueid: $uniqueid, fromTime: $fromTime, toTime: $toTime, timezone: $timezone, isEstimatedLoss: $isEstimatedLoss) {
                 fuelConsumed mileage distance refuelVolume pilfregeVolume noOfRefuels noOfPilfreges
                 events { refuelEvents { alertvalue start_address eventstarttime } pilferageEvents { alertvalue start_address eventstarttime } }
             }
         }"""
         
-        payload = {
-            "query": query,
-            "variables": { "uniqueid": str(internal_device_id).strip(), "fromTime": from_time, "toTime": to_time, "timezone": "Asia/Kolkata", "isEstimatedLoss": False }
-        }
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TAABI_API_KEY}"}
-        response = requests.post(url, json=payload, headers=headers, timeout=10)
-        data = response.json().get("data", {})
-        return data.get("getFuelData") if data else {}
-    except Exception:
+        variables = { "uniqueid": str(internal_device_id).strip(), "fromTime": from_time, "toTime": to_time, "timezone": "Asia/Kolkata", "isEstimatedLoss": False }
+        resp_json = _taabi_graphql_post(query, variables, timeout=10)
+        if resp_json.get("errors"):
+            print(f"Taabi Fuel Analytics GraphQL Errors ({internal_device_id}): {resp_json.get('errors')}")
+        data = resp_json.get("data") or {}
+        return data.get("getFuelData") if data.get("getFuelData") else {}
+    except Exception as e:
+        print(f"Taabi Fuel Analytics Error ({internal_device_id}): {e}")
         return {}
     
 @app.get("/taabi/bulk")
 def get_bulk_taabi():
-    url = "https://dev-api-dtwin.taabi.ai/graphql"
+    if not TAABI_API_KEY:
+        return {}
     query = """
     query getAllDeviceLocations($configs: Configs) {
         devices: getAllDeviceLocations(configs: $configs) {
@@ -283,25 +369,27 @@ def get_bulk_taabi():
         }
     }
     """
-    payload = {"query": query, "variables": {"configs": {}}}
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TAABI_API_KEY}"}
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=10)
-        devices = response.json().get("data", {}).get("devices", [])
+        resp_json = _taabi_graphql_post(query, {"configs": {}}, timeout=10)
+        if resp_json.get("errors"):
+            print(f"Taabi Bulk GraphQL Errors: {resp_json.get('errors')}")
+        devices = (resp_json.get("data") or {}).get("devices") or []
         fuel_map = {}
         
         def process_device(dev):
-            clean_vn = str(dev.get('vehicleNumber', '')).replace("-", "").replace(" ", "").upper()
-            lat = dev.get('latitude')
-            lng = dev.get('longitude')
-            loc_str = reverse_geocode(lat, lng) if lat and lng else "Location Unavailable"
+            raw_vn = dev.get('vehicleNumber') or dev.get('vehicle_number') or ''
+            clean_vn = re.sub(r'[^A-Za-z0-9]', '', str(raw_vn)).upper()
+            lat = _parse_taabi_coord(dev.get('latitude') if dev.get('latitude') is not None else dev.get('lat'))
+            lng = _parse_taabi_coord(dev.get('longitude') if dev.get('longitude') is not None else dev.get('lng'))
+            has_coords = lat is not None and lng is not None and lat != 0.0 and lng != 0.0
+            loc_str = reverse_geocode(lat, lng) if has_coords else "Location Unavailable"
             return clean_vn, {
-                "internal_id": dev.get('vehicleNumber', clean_vn),
+                "internal_id": raw_vn or clean_vn,
                 "fuel": dev.get('fuelValueLtrs', 'N/A'),
                 "speed": dev.get('speed', 0),
                 "status": "Halted" if dev.get('haltStatus') else "Moving",
-                "lat": lat,
-                "lng": lng,
+                "lat": lat if has_coords else None,
+                "lng": lng if has_coords else None,
                 "location": loc_str 
             }
 
@@ -328,8 +416,8 @@ def get_bulk_fuel_active():
     results = {}
     
     def fetch_for_vehicle(vn, s_date):
-        clean_vn = vn.replace("-", "").replace(" ", "").upper()
-        internal_id = bulk_live.get(clean_vn, {}).get("internal_id", vn)
+        matched_live = _find_in_bulk_map(bulk_live, vn) or {}
+        internal_id = matched_live.get("internal_id", vn)
         data = get_taabi_fuel_analytics(internal_id, s_date, None)
         if not isinstance(data, dict):
             data = {}
@@ -340,7 +428,7 @@ def get_bulk_fuel_active():
         futures = [executor.submit(fetch_for_vehicle, row[0], row[1]) for row in active_trips]
         for future in concurrent.futures.as_completed(futures):
             vn, data = future.result()
-            clean_vn = vn.replace("-", "").replace(" ", "").upper()
+            clean_vn = re.sub(r'[^A-Za-z0-9]', '', str(vn)).upper()
             results[clean_vn] = data
     return results
 
@@ -569,14 +657,12 @@ def complete_trip(trip_id: int, data: TripCompleteUpdate, request: Request):
     finally:
         cursor.close(); conn.close()
 
-# 🌟 NEW ENDPOINT: REVERT COMPLETED TRIP BACK TO ACTIVE
 @app.put("/trips/{trip_id}/revert-active")
 def revert_trip_to_active(trip_id: int, request: Request):
     current_user = get_current_user(request)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        # Check if permanently locked
         cursor.execute("SELECT is_locked, tracking_number FROM trips WHERE trip_id = %s", (trip_id,))
         row = cursor.fetchone()
         if not row:
@@ -584,7 +670,6 @@ def revert_trip_to_active(trip_id: int, request: Request):
         if row[0]:
             raise HTTPException(status_code=400, detail="Cannot revert a permanently locked trip.")
             
-        # Revert date
         cursor.execute("""
             UPDATE trips 
             SET actual_delivery_date = NULL 
@@ -674,12 +759,14 @@ def get_active_trips():
         bulk_gps = {}
 
     for trip in active_trips:
-        clean_vn = str(trip.get('vehicle_number', '')).replace("-", "").replace(" ", "").upper()
-        gps_info = bulk_gps.get(clean_vn)
+        gps_info = _find_in_bulk_map(bulk_gps, trip.get('vehicle_number', ''))
         if gps_info and gps_info.get("location") and gps_info.get("location") != "Location Unavailable":
             trip['tracking_location'] = gps_info["location"]
+            trip['location_source'] = 'GPS'
         else:
+            has_manual = bool((trip.get('tracking_location') or '').strip())
             trip['tracking_location'] = trip.get('tracking_location') or trip.get('source_city')
+            trip['location_source'] = 'MANUAL' if has_manual else 'DEFAULT'
         trip['tracking_status'] = trip.get('tracking_status') or 'RUNNING'
 
     return active_trips
@@ -818,6 +905,19 @@ def locked_edit_trip(trip_id: int, trip_data: dict, request: Request):
     finally:
         cursor.close(); conn.close()
 
+@app.on_event("startup")
+def ensure_tracking_columns():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_location TEXT;")
+        cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_status VARCHAR(50) DEFAULT 'RUNNING';")
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        print(f"Startup column check error: {e}")
+
 @app.put("/trips/{trip_id}/tracking")
 def update_trip_tracking(trip_id: int, data: TrackingUpdate, request: Request):
     current_user = get_current_user(request)
@@ -825,12 +925,18 @@ def update_trip_tracking(trip_id: int, data: TrackingUpdate, request: Request):
     cursor = conn.cursor()
     try:
         cursor.execute("UPDATE trips SET tracking_location = %s, tracking_status = %s WHERE trip_id = %s", (data.tracking_location, data.tracking_status, trip_id))
+        cursor.execute("SAVEPOINT log_sp")
         try:
-            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Tracking Updated", f"Trip {trip_id}: Status '{data.tracking_status}'", current_user))
+            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Tracking Updated", f"Trip {trip_id}: {data.tracking_location} ({data.tracking_status})", current_user))
+            cursor.execute("RELEASE SAVEPOINT log_sp")
         except Exception:
-            cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Tracking Updated", f"Trip {trip_id}: Status '{data.tracking_status}'"))
+            cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
+            try:
+                cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Tracking Updated", f"Trip {trip_id}: {data.tracking_location} ({data.tracking_status})"))
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
         conn.commit()
-        return {"status": "Success"}
+        return {"status": "Success", "tracking_location": data.tracking_location, "tracking_status": data.tracking_status}
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
@@ -1200,7 +1306,6 @@ def settle_driver_payment(data: DriverSettleUpdate, request: Request):
     finally:
         cursor.close(); conn.close()
 
-# 🌟 IST (+5:30) TIMESTAMPS
 @app.get("/logs")
 def get_system_logs():
     conn = get_db_connection()
@@ -1410,7 +1515,7 @@ def get_employee_ledger_entries(employee: Optional[str] = None, month: Optional[
         cursor.close()
         conn.close()
 
-# 🌟 UNIFIED RECONCILER WITH NEXT-TRIP PRIORITY & PREVIOUS-TRIP FALLBACK
+# UNIFIED RECONCILER WITH NEXT-TRIP PRIORITY & PREVIOUS-TRIP FALLBACK
 @app.post("/reconcile/upload-statements")
 async def reconcile_statements(
     request: Request,
@@ -1430,7 +1535,6 @@ async def reconcile_statements(
     }
 
     try:
-        # Load all trips (both active and completed) so refuels on edge dates are never dropped
         cursor.execute("""
             SELECT t.trip_id, t.vehicle_number, t.trip_start_date, t.actual_delivery_date,
                    tf.fastag_details, tf.driver_hisaab_entries, tf.advance_details
@@ -1474,11 +1578,9 @@ async def reconcile_statements(
                     vehicle_trips[veh_clean] = []
                 vehicle_trips[veh_clean].append(t_data)
 
-        # Sort each vehicle's trips by start date ascending
         for veh_clean in vehicle_trips:
             vehicle_trips[veh_clean].sort(key=lambda x: x["start"])
 
-        # Match each parsed record to its trip
         for rec in all_records:
             veh = rec.get("vehicle")
             rec_date = rec.get("date")
@@ -1494,10 +1596,8 @@ async def reconcile_statements(
 
             target_trip = None
             if trips_for_v:
-                # 1. Exact match: Check if transaction falls within an active/completed trip window
                 for idx, t_data in enumerate(trips_for_v):
                     curr_start = t_data["start"]
-                    # Allow 1-day head buffer for loading departure night (e.g. 30 SEP for 01 OCT trip)
                     buffered_start = (datetime.strptime(curr_start, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d") if idx == 0 else curr_start
                     
                     t_deliv = t_data.get("deliv")
@@ -1511,21 +1611,18 @@ async def reconcile_statements(
                             target_trip = t_data
                             break
 
-                # 🌟 2. Priority 1: Next Trip (the upcoming trip scheduled on or after transaction date)
                 if not target_trip:
                     future_trips = [t for t in trips_for_v if t["start"] >= rec_date]
                     if future_trips:
                         future_trips.sort(key=lambda t: t["start"])
                         target_trip = future_trips[0]
 
-                # 🌟 3. Priority 2: Previous Trip (if no next trip exists, attach to the most recent trip before the date)
                 if not target_trip:
                     past_trips = [t for t in trips_for_v if t["start"] <= rec_date]
                     if past_trips:
                         past_trips.sort(key=lambda t: t["start"], reverse=True)
                         target_trip = past_trips[0]
 
-                # 4. Final safety fallback: attach to latest trip in system for this vehicle
                 if not target_trip:
                     target_trip = trips_for_v[-1]
 
@@ -1552,7 +1649,6 @@ async def reconcile_statements(
                         "balance": rec.get("balance"),
                         "fingerprint": fp
                     })
-                    # Keep FASTag list chronologically sorted by date
                     fl.sort(key=lambda x: x.get("txn_time") or x.get("date", ""))
                     target_trip["dirty_fastag"] = True
                     summary["entries_added"] += 1
@@ -1631,7 +1727,6 @@ async def reconcile_statements(
             else:
                 summary["unmatched_records"] += 1
 
-        # Commit updates back to database
         for t_id, t_data in trip_cache.items():
             if t_data["dirty_fastag"]:
                 cursor.execute("UPDATE trip_finances SET fastag_details = %s WHERE trip_id = %s;", (json.dumps(t_data["fastag_list"]), t_id))

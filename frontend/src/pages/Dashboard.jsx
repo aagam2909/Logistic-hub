@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
 import ActivityLog from '../utils/ActivityLog';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
@@ -198,81 +199,210 @@ function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
   );
 }
 
-// --- RUNNING SHEET RECEIPT MODAL ---
-function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
+function parseJsonArraySafe(val) {
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val || '[]');
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseEntryTimestamp(dateTimeStr, fallbackDateStr) {
+  const raw = String(dateTimeStr || fallbackDateStr || '').trim();
+  if (!raw) return 0;
+
+  // Match DD-MM-YYYY or DD/MM/YYYY with optional time HH:MM(:SS)
+  const dmyMatch = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (dmyMatch) {
+    const [, dd, mm, yyyy, hh = '0', min = '0', ss = '0'] = dmyMatch;
+    return new Date(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)).getTime();
+  }
+
+  // Match YYYY-MM-DD with optional time
+  const ymdMatch = raw.match(/^(\d{4})[-/](\d{2})[-/](\d{2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (ymdMatch) {
+    const [, yyyy, mm, dd, hh = '0', min = '0', ss = '0'] = ymdMatch;
+    return new Date(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)).getTime();
+  }
+
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+// --- RUNNING SHEET RECEIPT MODAL (SINGLE OR MULTI-TRIP COMBINED) ---
+function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef });
+
+  const inputTrips = Array.isArray(selectedTrips) && selectedTrips.length > 0
+    ? selectedTrips
+    : (tripSummary ? [tripSummary] : []);
 
   const [loading, setLoading] = useState(false);
-  const [fullTrip, setFullTrip] = useState(null);
+  const [fullTrips, setFullTrips] = useState([]);
   const [showAllTolls, setShowAllTolls] = useState(false);
 
+  const firstVehicle = (inputTrips[0]?.vehicle_number || '').toUpperCase().trim();
+  const isMultiInput = inputTrips.length > 1;
+
+  const handlePrint = useReactToPrint({
+    contentRef: receiptRef,
+    documentTitle: isMultiInput ? `Combined_Running_Sheet_${firstVehicle}` : `Running_Sheet_${firstVehicle}`,
+    pageStyle: A4_PRINT_PAGE_STYLE
+  });
+
+  const tripIdsKey = inputTrips.map(t => t.trip_id).join(',');
+
   useEffect(() => {
-    if (isOpen && tripSummary?.trip_id) {
+    if (isOpen && inputTrips.length > 0) {
       setLoading(true);
       setShowAllTolls(false);
-      axios.get(`${API_BASE}/trips/details/${tripSummary.trip_id}`)
-        .then(res => setFullTrip(res.data))
-        .catch(() => setFullTrip(tripSummary))
+      Promise.all(
+        inputTrips.map(t =>
+          t?.trip_id
+            ? axios.get(`${API_BASE}/trips/details/${t.trip_id}`).then(res => res.data).catch(() => t)
+            : Promise.resolve(t)
+        )
+      )
+        .then(results => setFullTrips(results))
         .finally(() => setLoading(false));
+    } else {
+      setFullTrips([]);
     }
-  }, [isOpen, tripSummary]);
+  }, [isOpen, tripIdsKey]);
 
-  if (!isOpen || !tripSummary) return null;
+  if (!isOpen || inputTrips.length === 0) return null;
 
-  const trip = fullTrip || tripSummary;
-  const vehicleNo = (trip.vehicle_number || '').toUpperCase().trim();
-  const currentOwner = (trip.owner_name || '').toUpperCase();
+  const tripsList = fullTrips.length > 0 ? fullTrips : inputTrips;
+  const isMultiTrip = tripsList.length > 1;
+  const primaryTrip = tripsList[0];
+
+  const vehicleNo = (primaryTrip.vehicle_number || '').toUpperCase().trim();
+  const currentOwner = (primaryTrip.owner_name || '').toUpperCase();
   const companyName = currentOwner === 'JFC' ? "JAIN FREIGHT CARRIER" : "JAIPUR TRANSPORT AGENCY";
 
-  const fastagDetails = typeof trip.fastag_details === 'string' ? JSON.parse(trip.fastag_details || '[]') : (trip.fastag_details || []);
-  const hisaabEntries = typeof trip.driver_hisaab_entries === 'string' ? JSON.parse(trip.driver_hisaab_entries || '[]') : (trip.driver_hisaab_entries || []);
-  const advanceDetails = typeof trip.advance_details === 'string' ? JSON.parse(trip.advance_details || '[]') : (trip.advance_details || []);
+  const uniqueDrivers = [...new Set(tripsList.map(t => (t.driver_name || '').trim()).filter(Boolean))];
+  const driverDisplay = uniqueDrivers.length > 0 ? uniqueDrivers.join(', ') : 'N/A';
 
-  const km = parseFloat(trip.total_km || 0);
+  const startDates = tripsList.map(t => t.trip_start_date).filter(Boolean).sort();
+  const endDates = tripsList.map(t => t.actual_delivery_date || t.unloading_date || t.finance_unloading_date || t.trip_start_date).filter(Boolean).sort();
+  const earliestStart = startDates[0] || primaryTrip.trip_start_date;
+  const latestEnd = endDates[endDates.length - 1] || primaryTrip.actual_delivery_date || primaryTrip.unloading_date;
 
-  const dieselEntries = hisaabEntries.filter(x => x.category === 'Diesel');
+  const km = tripsList.reduce((sum, t) => sum + parseFloat(t.total_km || 0), 0);
+
+  const routesSummary = tripsList.map((t, idx) => ({
+    index: idx + 1,
+    trip_id: t.trip_id,
+    tracking_number: t.tracking_number || `Trip #${t.trip_id}`,
+    route: `${t.source_city || '-'} → ${t.destination_city || '-'}`,
+    km: parseFloat(t.total_km || 0),
+    date: formatDate(t.trip_start_date)
+  }));
+
+  const sortChronologically = (a, b) => {
+    const msA = parseEntryTimestamp(a.txn_time || a.date || a.acct_time, a._fallbackDate);
+    const msB = parseEntryTimestamp(b.txn_time || b.date || b.acct_time, b._fallbackDate);
+    if (msA !== msB) return msA - msB;
+    return String(a.txn_time || a.date || '').localeCompare(String(b.txn_time || b.date || ''));
+  };
+
+  // Merge & sort HSD (Diesel) entries
+  const dieselEntries = tripsList.flatMap(t => {
+    const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
+    return hisaab
+      .filter(x => x.category === 'Diesel')
+      .map(x => ({
+        ...x,
+        _tripRef: t.tracking_number || `#${t.trip_id}`,
+        _routeRef: `${t.source_city || '-'} → ${t.destination_city || '-'}`,
+        _fallbackDate: t.trip_start_date
+      }));
+  }).sort(sortChronologically);
+
   const totalHsdFilledLiters = dieselEntries.reduce((s, d) => s + parseFloat(d.liters || 0), 0);
   const totalHsdFilledCost = dieselEntries.reduce((s, d) => s + parseFloat(d.amount || 0), 0);
-  const hsdOpeningTank = parseFloat(trip.diesel_opening_tank || 0);
-  const hsdClosingTank = parseFloat(trip.diesel_closing_tank || 0);
+  const hsdOpeningTank = tripsList.reduce((s, t) => s + parseFloat(t.diesel_opening_tank || 0), 0);
+  const hsdClosingTank = tripsList.reduce((s, t) => s + parseFloat(t.diesel_closing_tank || 0), 0);
   const netHsdConsumedLiters = Math.max(0, (hsdOpeningTank + totalHsdFilledLiters) - hsdClosingTank);
   const avgDieselRate = totalHsdFilledLiters > 0 ? (totalHsdFilledCost / totalHsdFilledLiters) : 90.0;
   const netHsdConsumedCost = parseFloat((netHsdConsumedLiters * avgDieselRate).toFixed(2));
 
-  const sortedFastagDetails = [...fastagDetails].sort((a, b) => {
-    const tA = a.txn_time || a.date || '';
-    const tB = b.txn_time || b.date || '';
-    return tA.localeCompare(tB);
-  });
+  // Merge & sort FASTag Toll entries (both MANUAL_LUMPSUM and Excel toll logs)
+  const sortedFastagDetails = tripsList.flatMap(t => {
+    const ft = parseJsonArraySafe(t.fastag_details);
+    return ft.map(f => ({
+      ...f,
+      _tripRef: t.tracking_number || `#${t.trip_id}`,
+      _fallbackDate: t.trip_start_date
+    }));
+  }).sort(sortChronologically);
+
   const totalActualFastag = sortedFastagDetails.reduce((s, f) => s + parseFloat(f.amount || 0), 0);
-  const latestWalletBalance = sortedFastagDetails.length > 0 && sortedFastagDetails[sortedFastagDetails.length - 1].balance !== undefined ? parseFloat(sortedFastagDetails[sortedFastagDetails.length - 1].balance) : null;
+  const walletEntries = sortedFastagDetails.filter(f => f.balance !== undefined && f.balance !== null && f.balance !== '');
+  const latestWalletBalance = walletEntries.length > 0 ? parseFloat(walletEntries[walletEntries.length - 1].balance) : null;
 
-  const roadCashList = advanceDetails.filter(a => parseFloat(a.amount || 0) > 0);
-  const totalRoadCashGiven = roadCashList.reduce((s, a) => s + parseFloat(a.amount || 0), 0) || parseFloat(trip.adv_amt || 0);
+  // Merge & sort Road Cash Advances
+  const roadCashList = tripsList.flatMap(t => {
+    const advArr = parseJsonArraySafe(t.advance_details).filter(a => parseFloat(a.amount || 0) > 0);
+    if (advArr.length > 0) {
+      return advArr.map(a => ({
+        ...a,
+        _tripRef: t.tracking_number || `#${t.trip_id}`,
+        _fallbackDate: t.trip_start_date
+      }));
+    }
+    const fallbackAdv = parseFloat(t.adv_amt || 0);
+    if (fallbackAdv > 0) {
+      return [{
+        date: t.trip_start_date,
+        source: 'Trip Cash Advance',
+        amount: fallbackAdv,
+        _tripRef: t.tracking_number || `#${t.trip_id}`,
+        _fallbackDate: t.trip_start_date
+      }];
+    }
+    return [];
+  }).sort(sortChronologically);
 
-  const otherExpenses = hisaabEntries.filter(x => x.category !== 'Diesel');
+  const totalRoadCashGiven = roadCashList.reduce((s, a) => s + parseFloat(a.amount || 0), 0);
+
+  // Merge & sort Other Road Expenses (non-Diesel driver_hisaab_entries)
+  const otherExpenses = tripsList.flatMap(t => {
+    const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
+    return hisaab
+      .filter(x => x.category !== 'Diesel')
+      .map(x => ({
+        ...x,
+        _tripRef: t.tracking_number || `#${t.trip_id}`,
+        _fallbackDate: t.trip_start_date
+      }));
+  }).sort(sortChronologically);
+
   const totalOtherExpenses = otherExpenses.reduce((s, e) => s + parseFloat(e.amount || 0), 0);
 
   const driverWageRate = 3.5;
-  const driverTotalRate = 4.5;
-  const driverRemainingRate = 1.0;
-
-  const driverWageAdvance = parseFloat(trip.driver_advance || (km * driverWageRate).toFixed(2));
-  const driverTotalPay = parseFloat(trip.driver_total || (km * driverTotalRate).toFixed(2));
-  const driverRemainingPay = parseFloat(trip.driver_remaining || (km * driverRemainingRate).toFixed(2));
-  const estFastag = parseFloat(trip.fastag_estimate || (km * 5.75).toFixed(2));
+  const driverWageAdvance = tripsList.reduce((s, t) => {
+    const tKm = parseFloat(t.total_km || 0);
+    return s + parseFloat(t.driver_advance || (tKm * driverWageRate).toFixed(2));
+  }, 0);
 
   const totalDriverOutflow = netHsdConsumedCost + totalActualFastag + totalOtherExpenses;
   const netDriverBalance = totalRoadCashGiven - (totalOtherExpenses + driverWageAdvance);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[95vh] animate-in fade-in zoom-in-95">
-        <div className="flex justify-between items-center p-4 border-b bg-gray-50">
+        <div className="flex justify-between items-center p-4 border-b bg-gray-50 print:hidden">
           <div className="flex items-center gap-2">
             <Receipt className="h-5 w-5 text-indigo-600" />
-            <h3 className="font-bold text-slate-800 text-sm md:text-base">Trip Running Sheet & Driver Settlement</h3>
+            <h3 className="font-bold text-slate-800 text-sm md:text-base">
+              {isMultiTrip ? `Combined Running Sheet (${tripsList.length} Trips)` : 'Trip Running Sheet & Driver Settlement'}
+            </h3>
             <span className="bg-slate-200 text-slate-700 text-[10px] font-bold px-2 py-0.5 rounded">REGISTER FORMAT</span>
           </div>
           <button onClick={onClose} className="p-1 hover:bg-gray-200 rounded-lg text-gray-500 cursor-pointer">
@@ -280,39 +410,59 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6 bg-slate-100">
+        <div className="flex-1 overflow-y-auto p-6 bg-slate-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
           {loading ? (
             <div className="flex justify-center items-center py-20 text-gray-400">
               <Loader2 className="h-8 w-8 animate-spin mr-2" /> Loading Running Sheet...
             </div>
           ) : (
-            <div ref={receiptRef} className="bg-white p-8 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-4xl text-xs md:text-sm print:p-0 print:border-none print:shadow-none font-sans">
+            <div ref={receiptRef} className="print-sheet-container bg-white p-8 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-4xl text-xs md:text-sm print:p-0 print:border-none print:shadow-none font-sans">
               
-              <div className="border-b-2 border-slate-900 pb-3 mb-4 flex justify-between items-end">
+              <div className="border-b-2 border-slate-900 pb-3 mb-4 flex justify-between items-end break-inside-avoid">
                 <div>
                   <h1 className="text-xl font-black text-slate-900 uppercase tracking-tight">{companyName}</h1>
-                  <p className="text-gray-500 font-medium text-xs">Vehicle Trip Running Sheet</p>
+                  <p className="text-gray-500 font-medium text-xs">
+                    {isMultiTrip ? `Combined Vehicle Running Sheet (${tripsList.length} Selected Trips)` : 'Vehicle Trip Running Sheet'}
+                  </p>
                 </div>
                 <div className="text-right">
                   <span className="text-lg font-black text-slate-900">{vehicleNo}</span>
-                  <p className="text-xs font-bold text-gray-600">Driver: {trip.driver_name || 'N/A'}</p>
+                  <p className="text-xs font-bold text-gray-600">Driver: {driverDisplay}</p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3 mb-5 text-xs">
+              <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3 mb-4 text-xs break-inside-avoid">
                 <div>
-                  <span className="text-gray-400 block text-[10px] uppercase font-bold">Trip Dates</span>
-                  <span className="font-bold text-slate-800">{formatDate(trip.trip_start_date)} → {formatDate(trip.actual_delivery_date || trip.unloading_date)}</span>
+                  <span className="text-gray-400 block text-[10px] uppercase font-bold">{isMultiTrip ? 'Date Span' : 'Trip Dates'}</span>
+                  <span className="font-bold text-slate-800">{formatDate(earliestStart)} → {formatDate(latestEnd)}</span>
                 </div>
                 <div>
-                  <span className="text-gray-400 block text-[10px] uppercase font-bold">Route</span>
-                  <span className="font-bold text-slate-800">{trip.source_city} → {trip.destination_city} ({km} KM)</span>
+                  <span className="text-gray-400 block text-[10px] uppercase font-bold">{isMultiTrip ? 'Combined Distance' : 'Route'}</span>
+                  <span className="font-bold text-slate-800">
+                    {isMultiTrip ? `${tripsList.length} Trips (${km.toFixed(1)} KM)` : `${primaryTrip.source_city} → ${primaryTrip.destination_city} (${km} KM)`}
+                  </span>
                 </div>
                 <div>
                   <span className="text-gray-400 block text-[10px] uppercase font-bold">FASTag Wallet Balance</span>
-                  <span className="font-bold text-emerald-700">{latestWalletBalance !== null ? `₹${latestWalletBalance.toFixed(2)}` : 'Recorded'}</span>
+                  <span className="font-bold text-emerald-700">{latestWalletBalance !== null && !Number.isNaN(latestWalletBalance) ? `₹${latestWalletBalance.toFixed(2)}` : 'Recorded'}</span>
                 </div>
               </div>
+
+              {isMultiTrip && (
+                <div className="border border-slate-200 rounded-xl p-3 mb-5 bg-white break-inside-avoid">
+                  <span className="text-gray-500 block text-[10px] uppercase font-bold mb-2">Included Routes & Tracking Numbers</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                    {routesSummary.map((r) => (
+                      <div key={r.trip_id || r.index} className="flex items-center justify-between bg-slate-50 px-2.5 py-1.5 rounded border border-slate-100">
+                        <span className="font-semibold text-slate-800 truncate">
+                          <span className="text-indigo-700 font-bold">Route {r.index}:</span> {r.tracking_number} ({r.route})
+                        </span>
+                        <span className="font-bold text-slate-600 ml-2 whitespace-nowrap">{r.km} KM</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
                 <div className="border border-amber-200 rounded-xl overflow-hidden bg-white">
@@ -320,44 +470,50 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                     <span className="font-bold text-xs text-amber-900">⛽ HSD (Diesel) Entries</span>
                     <span className="text-[10px] font-bold text-amber-700">{dieselEntries.length} Refuels</span>
                   </div>
-                  <table className="w-full text-[11px] text-left">
+                  <table className="w-full table-fixed text-[11px] text-left">
                     <thead className="bg-amber-50/50 text-amber-800 font-bold border-b text-[10px]">
-                      <tr><th className="p-2">Date / Time</th><th className="p-2">Liters</th><th className="p-2 text-right">Amount (₹)</th></tr>
+                      <tr>
+                        <th className="p-2 w-[36%]">Date / Time</th>
+                        {isMultiTrip && <th className="p-2 w-[24%]">Trip</th>}
+                        <th className="p-2 w-[18%]">Liters</th>
+                        <th className="p-2 text-right w-[22%]">Amount (₹)</th>
+                      </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
                       {hsdOpeningTank > 0 && (
                         <tr className="bg-amber-50/20">
-                          <td className="p-2 text-gray-500 italic">Opening Tank</td>
+                          <td className="p-2 text-gray-500 italic" colSpan={isMultiTrip ? 2 : 1}>Opening Tank</td>
                           <td className="p-2 font-bold">{hsdOpeningTank} L</td>
                           <td className="p-2 text-right text-gray-500">-</td>
                         </tr>
                       )}
                       {dieselEntries.map((d, i) => (
                         <tr key={i}>
-                          <td className="p-2 text-gray-600">{d.txn_time || formatDate(d.date)}</td>
+                          <td className="p-2 text-gray-600 break-words">{d.txn_time || formatDate(d.date)}</td>
+                          {isMultiTrip && <td className="p-2 text-gray-500 font-semibold truncate">{d._tripRef}</td>}
                           <td className="p-2 font-bold text-slate-800">{parseFloat(d.liters || 0).toFixed(1)} L</td>
                           <td className="p-2 text-right font-bold text-amber-800">₹{parseFloat(d.amount || 0).toFixed(2)}</td>
                         </tr>
                       ))}
                       {dieselEntries.length === 0 && (
-                        <tr><td colSpan="3" className="p-3 text-center text-gray-400 italic">No fuel entries logged</td></tr>
+                        <tr><td colSpan={isMultiTrip ? 4 : 3} className="p-3 text-center text-gray-400 italic">No fuel entries logged</td></tr>
                       )}
                     </tbody>
                     <tfoot className="bg-amber-50 font-bold border-t border-amber-200 text-xs">
                       <tr>
-                        <td className="p-2 text-amber-900">Total Filled</td>
+                        <td className="p-2 text-amber-900" colSpan={isMultiTrip ? 2 : 1}>Total Filled</td>
                         <td className="p-2">{totalHsdFilledLiters.toFixed(1)} L</td>
                         <td className="p-2 text-right text-amber-900">₹{totalHsdFilledCost.toFixed(2)}</td>
                       </tr>
                       {hsdClosingTank > 0 && (
                         <tr className="text-emerald-800 bg-emerald-50/50">
-                          <td className="p-2">Less Closing Tank</td>
+                          <td className="p-2" colSpan={isMultiTrip ? 2 : 1}>Less Closing Tank</td>
                           <td className="p-2">-{hsdClosingTank} L</td>
                           <td className="p-2 text-right">-₹{(hsdClosingTank * avgDieselRate).toFixed(2)}</td>
                         </tr>
                       )}
                       <tr className="bg-amber-100 text-amber-950 font-black">
-                        <td className="p-2">Net HSD Used</td>
+                        <td className="p-2" colSpan={isMultiTrip ? 2 : 1}>Net HSD Used</td>
                         <td className="p-2">{netHsdConsumedLiters.toFixed(1)} L</td>
                         <td className="p-2 text-right">₹{netHsdConsumedCost.toFixed(2)}</td>
                       </tr>
@@ -370,15 +526,22 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                     <span className="font-bold text-xs text-indigo-900">💵 Road Cash Advances Given</span>
                     <span className="text-[10px] font-bold text-indigo-700">{roadCashList.length} Disbursed</span>
                   </div>
-                  <table className="w-full text-[11px] text-left">
+                  <table className="w-full table-fixed text-[11px] text-left">
                     <thead className="bg-indigo-50/50 text-indigo-800 font-bold border-b text-[10px]">
-                      <tr><th className="p-2">Date / Time</th><th className="p-2">Source / Notes</th><th className="p-2 text-right">Amount (₹)</th></tr>
+                      <tr>
+                        <th className="p-2 w-[32%]">Date / Time</th>
+                        <th className="p-2 w-[44%]">{isMultiTrip ? 'Trip / Source' : 'Source / Notes'}</th>
+                        <th className="p-2 text-right w-[24%]">Amount (₹)</th>
+                      </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
                       {roadCashList.map((a, i) => (
                         <tr key={i}>
-                          <td className="p-2 text-gray-600">{a.txn_time || formatDate(a.date)}</td>
-                          <td className="p-2 text-gray-700 truncate max-w-[120px]">{a.source || a.reason || 'Cash Float'}</td>
+                          <td className="p-2 text-gray-600 break-words">{a.txn_time || formatDate(a.date)}</td>
+                          <td className="p-2 text-gray-700 truncate">
+                            {isMultiTrip && <span className="text-[10px] font-bold text-indigo-700 mr-1">[{a._tripRef}]</span>}
+                            {a.source || a.reason || 'Cash Float'}
+                          </td>
                           <td className="p-2 text-right font-bold text-indigo-800">₹{parseFloat(a.amount || 0).toFixed(2)}</td>
                         </tr>
                       ))}
@@ -395,6 +558,43 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                   </table>
                 </div>
               </div>
+
+              {otherExpenses.length > 0 && (
+                <div className="border border-slate-200 rounded-xl overflow-hidden mb-5 bg-white">
+                  <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex justify-between items-center">
+                    <span className="font-bold text-xs text-slate-900">🧾 Other Road Expenses</span>
+                    <span className="text-[10px] font-bold text-slate-600">{otherExpenses.length} Entries</span>
+                  </div>
+                  <table className="w-full table-fixed text-[11px] text-left">
+                    <thead className="bg-slate-50/50 text-slate-700 font-bold border-b text-[10px]">
+                      <tr>
+                        <th className="p-2 w-[20%]">Date</th>
+                        {isMultiTrip && <th className="p-2 w-[20%]">Trip</th>}
+                        <th className="p-2 w-[20%]">Category</th>
+                        <th className="p-2 w-[24%]">Notes / Place</th>
+                        <th className="p-2 text-right w-[16%]">Amount (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {otherExpenses.map((e, i) => (
+                        <tr key={i}>
+                          <td className="p-2 text-gray-600">{e.txn_time || formatDate(e.date)}</td>
+                          {isMultiTrip && <td className="p-2 text-gray-500 font-semibold truncate">{e._tripRef}</td>}
+                          <td className="p-2 font-bold text-slate-800">{e.category || 'Expense'}</td>
+                          <td className="p-2 text-gray-600 truncate">{[e.place, e.reason].filter(Boolean).join(' - ') || '-'}</td>
+                          <td className="p-2 text-right font-bold text-slate-900">₹{parseFloat(e.amount || 0).toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot className="bg-slate-50 font-bold border-t border-slate-200 text-xs">
+                      <tr>
+                        <td colSpan={isMultiTrip ? 4 : 3} className="p-2 text-slate-900">Total Other Road Expenses</td>
+                        <td className="p-2 text-right text-slate-900 font-black">₹{totalOtherExpenses.toFixed(2)}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              )}
 
               <div className="border border-emerald-200 rounded-xl overflow-hidden mb-5 bg-white">
                 <div className="bg-emerald-50 px-3 py-2 border-b border-emerald-200 flex justify-between items-center">
@@ -416,14 +616,14 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                 </div>
 
                 <div className={showAllTolls ? "max-h-96 overflow-y-auto print:max-h-none print:overflow-visible" : ""}>
-                  <table className="w-full text-[11px] text-left">
+                  <table className="w-full table-fixed text-[11px] text-left">
                     <thead className="bg-emerald-50/50 text-emerald-900 font-bold border-b text-[10px] sticky top-0 print:static">
                       <tr>
-                        <th className="p-2">Transaction Time</th>
-                        <th className="p-2">Accounting Time</th>
-                        <th className="p-2">Toll Plaza Name</th>
-                        <th className="p-2 text-right">Amount (₹)</th>
-                        <th className="p-2 text-right">Balance (₹)</th>
+                        <th className="p-2 w-[22%]">Transaction Time</th>
+                        <th className="p-2 w-[20%]">Accounting Time</th>
+                        <th className="p-2 w-[30%]">{isMultiTrip ? 'Toll Plaza (Trip)' : 'Toll Plaza Name'}</th>
+                        <th className="p-2 text-right w-[14%]">Amount (₹)</th>
+                        <th className="p-2 text-right w-[14%]">Balance (₹)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
@@ -432,16 +632,19 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                         const amtNum = parseFloat(f.amount || 0);
                         return (
                           <tr key={i} className={`hover:bg-emerald-50/40 transition ${isHiddenOnScreen ? 'hidden print:table-row' : ''}`}>
-                            <td className="p-2 text-slate-800 font-semibold whitespace-nowrap">{f.txn_time || formatDate(f.date)}</td>
-                            <td className="p-2 text-gray-500 whitespace-nowrap">{f.acct_time || '-'}</td>
-                            <td className="p-2 text-slate-800 font-medium">{f.place || 'Toll Plaza'}</td>
+                            <td className="p-2 text-slate-800 font-semibold break-words">{f.txn_time || formatDate(f.date)}</td>
+                            <td className="p-2 text-gray-500 break-words">{f.acct_time || '-'}</td>
+                            <td className="p-2 text-slate-800 font-medium break-words">
+                              {f.place || 'Toll Plaza'}
+                              {isMultiTrip && <span className="text-[10px] text-emerald-700 font-semibold ml-1">({f._tripRef})</span>}
+                            </td>
                             <td className={`p-2 text-right font-bold whitespace-nowrap ${amtNum === 0 ? 'text-gray-400' : 'text-emerald-700'}`}>₹{amtNum.toFixed(2)}</td>
-                            <td className="p-2 text-right font-medium text-gray-600 whitespace-nowrap">{f.balance !== undefined && f.balance !== null ? `₹${parseFloat(f.balance).toFixed(2)}` : '-'}</td>
+                            <td className="p-2 text-right font-medium text-gray-600 whitespace-nowrap">{f.balance !== undefined && f.balance !== null && f.balance !== '' ? `₹${parseFloat(f.balance).toFixed(2)}` : '-'}</td>
                           </tr>
                         );
                       })}
                       {sortedFastagDetails.length === 0 && (
-                        <tr><td colSpan="5" className="p-3 text-center text-gray-400 italic">No FASTag tolls recorded for this trip</td></tr>
+                        <tr><td colSpan="5" className="p-3 text-center text-gray-400 italic">No FASTag tolls recorded</td></tr>
                       )}
                     </tbody>
                     <tfoot className="bg-emerald-50 font-bold border-t border-emerald-200 text-xs">
@@ -455,9 +658,9 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                 </div>
               </div>
 
-              <div className="border-2 border-slate-900 rounded-xl p-4 bg-slate-50">
+              <div className="border-2 border-slate-900 rounded-xl p-4 bg-slate-50 break-inside-avoid">
                 <h4 className="font-black text-xs uppercase tracking-wider text-slate-900 border-b border-slate-300 pb-2 mb-3">
-                  Trip Outflow & Driver Hisaab Settlement
+                  {isMultiTrip ? 'Consolidated Trip Outflow & Driver Hisaab Settlement' : 'Trip Outflow & Driver Hisaab Settlement'}
                 </h4>
                 <div className="space-y-1.5 text-xs">
                   <div className="flex justify-between">
@@ -481,7 +684,7 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                     <span>₹{totalRoadCashGiven.toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-blue-900 font-bold">
-                    <span>Driver Wage Earned ({km} KM @ ₹{driverWageRate}/km):</span>
+                    <span>Driver Wage Earned ({km.toFixed(1)} KM @ ₹{driverWageRate}/km):</span>
                     <span>₹{driverWageAdvance.toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between pt-2 border-t-2 border-slate-900 font-black text-sm bg-white p-2 rounded-lg mt-2">
@@ -493,11 +696,16 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
                 </div>
               </div>
 
+              <div className="hidden print:flex justify-between mt-12 pt-6 break-inside-avoid">
+                <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Driver Signature</div>
+                <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Authorized Signatory</div>
+              </div>
+
             </div>
           )}
         </div>
 
-        <div className="p-4 border-t bg-white flex justify-end gap-3">
+        <div className="p-4 border-t bg-white flex justify-end gap-3 print:hidden">
           <button onClick={handlePrint} className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer">
             <Printer className="h-4 w-4" /> Print Running Sheet
           </button>
@@ -514,7 +722,12 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary }) {
 function TravelSheetModal({ isOpen, onClose, trips }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTruck, setSelectedTruck] = useState(null);
-  const [selectedTripForReceipt, setSelectedTripForReceipt] = useState(null);
+  const [selectedTripIds, setSelectedTripIds] = useState([]);
+  const [tripsForReceipt, setTripsForReceipt] = useState([]);
+
+  useEffect(() => {
+    setSelectedTripIds([]);
+  }, [selectedTruck, isOpen]);
 
   if (!isOpen) return null;
 
@@ -601,6 +814,43 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
   const filteredTrucks = truckList.filter(trk => trk.vehicle_number.toLowerCase().includes(searchTerm.toLowerCase()));
   const activeTruckData = selectedTruck ? truckMap[selectedTruck] : null;
 
+  const visibleTruckTrips = (activeTruckData?.trips || []).filter(t => {
+    if (!searchTerm.trim()) return true;
+    const q = searchTerm.toLowerCase();
+    return (
+      (t.tracking_number || '').toLowerCase().includes(q) ||
+      (t.route || '').toLowerCase().includes(q) ||
+      (t.date || '').toLowerCase().includes(q)
+    );
+  });
+
+  const allVisibleSelected = visibleTruckTrips.length > 0 && visibleTruckTrips.every(t => selectedTripIds.includes(t.trip_id));
+
+  const toggleSelectAll = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleTruckTrips.map(t => t.trip_id));
+      setSelectedTripIds(prev => prev.filter(id => !visibleSet.has(id)));
+    } else {
+      const merged = new Set([...selectedTripIds, ...visibleTruckTrips.map(t => t.trip_id)]);
+      setSelectedTripIds([...merged]);
+    }
+  };
+
+  const toggleTripSelection = (tripId) => {
+    setSelectedTripIds(prev =>
+      prev.includes(tripId) ? prev.filter(id => id !== tripId) : [...prev, tripId]
+    );
+  };
+
+  const handleGenerateCombined = () => {
+    const chosen = (activeTruckData?.trips || [])
+      .filter(t => selectedTripIds.includes(t.trip_id))
+      .map(t => t.rawTrip);
+    if (chosen.length > 0) {
+      setTripsForReceipt(chosen);
+    }
+  };
+
   return (
     <>
       <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -609,7 +859,7 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
             <div>
               <div className="flex items-center gap-2">
                 {selectedTruck && (
-                  <button onClick={() => setSelectedTruck(null)} className="p-1 text-indigo-600 hover:bg-indigo-50 rounded-lg transition cursor-pointer" title="Back to all trucks">
+                  <button onClick={() => { setSelectedTruck(null); setSearchTerm(''); }} className="p-1 text-indigo-600 hover:bg-indigo-50 rounded-lg transition cursor-pointer" title="Back to all trucks">
                     <ArrowLeft className="h-5 w-5" />
                   </button>
                 )}
@@ -619,7 +869,7 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
                 </h3>
               </div>
               <p className="text-xs text-gray-500 mt-0.5">
-                {selectedTruck ? "Driver Wage Advance (₹3.5/KM) and Trip Road Expense Float are kept strictly separate." : "Truck-wise actual money disbursements."}
+                {selectedTruck ? "Select one or more trips to generate a combined Running Sheet, or click View for a single trip." : "Truck-wise actual money disbursements."}
               </p>
             </div>
             <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded cursor-pointer">
@@ -627,7 +877,7 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
             </button>
           </div>
 
-          <div className="mb-4">
+          <div className="mb-3">
             <input 
               type="text" 
               placeholder={selectedTruck ? "Search trips inside this truck..." : "Search by Truck Number (e.g. RJ14...)"} 
@@ -636,6 +886,34 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
               className="w-full border border-gray-200 rounded-xl p-2.5 text-xs outline-none focus:ring-2 focus:ring-indigo-100"
             />
           </div>
+
+          {selectedTruck && (
+            <div className="mb-3 bg-indigo-50/80 border border-indigo-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-10">
+              <div className="text-xs font-semibold text-indigo-900">
+                <span className="font-black">{selectedTripIds.length}</span> of {visibleTruckTrips.length} trips selected for <span className="font-black">{selectedTruck}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {selectedTripIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTripIds([])}
+                    className="px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 rounded-lg transition cursor-pointer"
+                  >
+                    Clear Selection
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={selectedTripIds.length === 0}
+                  onClick={handleGenerateCombined}
+                  className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition shadow-sm cursor-pointer"
+                >
+                  <Receipt className="h-4 w-4" />
+                  Generate Combined Running Sheet ({selectedTripIds.length} {selectedTripIds.length === 1 ? 'Trip' : 'Trips'} Selected)
+                </button>
+              </div>
+            </div>
+          )}
 
           {!selectedTruck ? (
             <div className="flex-1 overflow-x-auto overflow-y-auto border border-gray-200 rounded-xl mb-4">
@@ -678,9 +956,18 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
             </div>
           ) : (
             <div className="flex-1 overflow-x-auto overflow-y-auto border border-gray-200 rounded-xl mb-4 flex flex-col">
-              <table className="w-full text-xs text-left whitespace-nowrap min-w-[900px]">
+              <table className="w-full text-xs text-left whitespace-nowrap min-w-[940px]">
                 <thead className="bg-slate-100 text-slate-700 font-bold border-b border-gray-200 uppercase tracking-wider sticky top-0">
                   <tr>
+                    <th className="p-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAll}
+                        title="Select All / Deselect All"
+                        className="h-4 w-4 rounded border-gray-300 text-indigo-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="p-3">Tracking / Route</th>
                     <th className="p-3">Date</th>
                     <th className="p-3 text-right text-blue-700">Driver Wage Adv (₹3.5/km)</th>
@@ -692,27 +979,38 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {activeTruckData?.trips.map((t) => (
-                    <tr key={t.trip_id} className="hover:bg-slate-50 transition">
-                      <td className="p-3">
-                        <button onClick={() => setSelectedTripForReceipt(t.rawTrip)} className="font-bold text-blue-600 hover:underline">
-                          {t.tracking_number}
-                        </button>
-                        <span className="text-[11px] text-gray-500 block">{t.route}</span>
-                      </td>
-                      <td className="p-3 text-gray-600">{t.date}</td>
-                      <td className="p-3 text-right font-bold text-blue-700">₹{t.driver_wage_advance.toFixed(2)}</td>
-                      <td className="p-3 text-right font-bold text-indigo-700">₹{t.trip_road_cash_float.toFixed(2)}</td>
-                      <td className="p-3 text-right font-bold text-amber-700">₹{t.actual_diesel_cost.toFixed(2)}</td>
-                      <td className="p-3 text-right font-bold text-emerald-700">₹{t.actual_fastag_cost.toFixed(2)}</td>
-                      <td className="p-3 text-right font-black text-slate-900 bg-slate-200/50">₹{t.actual_operating_outflow.toFixed(2)}</td>
-                      <td className="p-3 text-center">
-                        <button onClick={() => setSelectedTripForReceipt(t.rawTrip)} className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded text-[11px] font-bold">
-                          View
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {visibleTruckTrips.map((t) => {
+                    const isChecked = selectedTripIds.includes(t.trip_id);
+                    return (
+                      <tr key={t.trip_id} className={`transition ${isChecked ? 'bg-indigo-50/60' : 'hover:bg-slate-50'}`}>
+                        <td className="p-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleTripSelection(t.trip_id)}
+                            className="h-4 w-4 rounded border-gray-300 text-indigo-600 cursor-pointer"
+                          />
+                        </td>
+                        <td className="p-3">
+                          <button onClick={() => setTripsForReceipt([t.rawTrip])} className="font-bold text-blue-600 hover:underline cursor-pointer">
+                            {t.tracking_number}
+                          </button>
+                          <span className="text-[11px] text-gray-500 block">{t.route}</span>
+                        </td>
+                        <td className="p-3 text-gray-600">{t.date}</td>
+                        <td className="p-3 text-right font-bold text-blue-700">₹{t.driver_wage_advance.toFixed(2)}</td>
+                        <td className="p-3 text-right font-bold text-indigo-700">₹{t.trip_road_cash_float.toFixed(2)}</td>
+                        <td className="p-3 text-right font-bold text-amber-700">₹{t.actual_diesel_cost.toFixed(2)}</td>
+                        <td className="p-3 text-right font-bold text-emerald-700">₹{t.actual_fastag_cost.toFixed(2)}</td>
+                        <td className="p-3 text-right font-black text-slate-900 bg-slate-200/50">₹{t.actual_operating_outflow.toFixed(2)}</td>
+                        <td className="p-3 text-center">
+                          <button onClick={() => setTripsForReceipt([t.rawTrip])} className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer">
+                            View
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -720,7 +1018,7 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
 
           <div className="flex justify-between items-center border-t pt-3">
             {selectedTruck ? (
-              <button onClick={() => setSelectedTruck(null)} className="text-xs font-bold text-indigo-600 flex items-center gap-1.5 cursor-pointer">
+              <button onClick={() => { setSelectedTruck(null); setSearchTerm(''); }} className="text-xs font-bold text-indigo-600 flex items-center gap-1.5 cursor-pointer">
                 <ArrowLeft className="h-4 w-4" /> Back to Truck Directory
               </button>
             ) : <span />}
@@ -730,9 +1028,9 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
       </div>
 
       <ReadOnlyReceiptModal 
-        isOpen={Boolean(selectedTripForReceipt)} 
-        onClose={() => setSelectedTripForReceipt(null)}
-        tripSummary={selectedTripForReceipt}
+        isOpen={tripsForReceipt.length > 0} 
+        onClose={() => setTripsForReceipt([])}
+        selectedTrips={tripsForReceipt}
       />
     </>
   );

@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useLocation, Link } from 'react-router-dom';
 import { Users, Search, Plus, Phone, FileSignature, MapPin, Trash2, Edit, Printer, X, Receipt, IndianRupee, AlertCircle, CheckCircle } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
@@ -31,7 +32,7 @@ function DriversHistory() {
   const [bulkHisaab, setBulkHisaab] = useState({});
 
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef });
+  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
 
   useEffect(() => { fetchDrivers(); }, []);
 
@@ -396,8 +397,8 @@ function DriversHistory() {
                <button onClick={() => setShowReceipt(false)} className="p-2 hover:bg-gray-200 rounded-lg text-gray-500 transition cursor-pointer"><X className="h-5 w-5" /></button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 bg-gray-100">
-               <div ref={receiptRef} className="bg-white p-10 mx-auto shadow-sm border border-gray-200 rounded-xl">
+            <div className="flex-1 overflow-y-auto p-6 bg-gray-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
+               <div ref={receiptRef} className="print-sheet-container bg-white p-10 mx-auto shadow-sm border border-gray-200 rounded-xl print:p-0 print:border-none print:shadow-none">
                   
                   <div className="border-b-2 border-slate-900 pb-6 mb-6 flex justify-between items-end">
                       <div>
@@ -484,7 +485,7 @@ function DriversHistory() {
 
                   {!history.length && <p className="text-center text-gray-500 py-4">No trips recorded for this driver.</p>}
 
-                  <div className="hidden print:flex justify-between mt-20 pt-8">
+                  <div className="hidden print:flex justify-between mt-20 pt-8 break-inside-avoid">
                      <div className="border-t border-gray-400 w-48 text-center pt-2 font-semibold text-sm">Driver's Signature</div>
                      <div className="border-t border-gray-400 w-48 text-center pt-2 font-semibold text-sm">Authorized Signatory</div>
                   </div>

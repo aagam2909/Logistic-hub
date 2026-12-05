@@ -5,6 +5,7 @@ import { useReactToPrint } from 'react-to-print';
 import { Printer, ArrowLeft, Loader2, Receipt, FileText, PlusCircle, X, Trash2, Save } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
 import { checkBillNoDuplicate } from '../utils/billCheck';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -72,25 +73,7 @@ function TripDetails() {
 
   const handlePrint = useReactToPrint({ 
     contentRef: receiptRef,
-    pageStyle: `
-      @page {
-        size: A4 portrait;
-        margin: 12mm 10mm 12mm 14mm !important;
-      }
-      @media print {
-        body {
-          -webkit-print-color-adjust: exact !important;
-          print-color-adjust: exact !important;
-        }
-        .bill-print-container {
-          width: 100% !important;
-          max-width: 100% !important;
-          box-sizing: border-box !important;
-          padding: 0 !important;
-          margin: 0 !important;
-        }
-      }
-    `
+    pageStyle: A4_PRINT_PAGE_STYLE
   });
 
   useEffect(() => {
@@ -261,7 +244,7 @@ function TripDetails() {
       </div>
 
       <div className="bg-white shadow-lg border border-gray-200 rounded-2xl overflow-hidden print:shadow-none print:border-none print:rounded-none print:overflow-visible">
-        <div ref={receiptRef} className="p-8 print:p-0 bg-white flex justify-center">
+        <div ref={receiptRef} className="print-sheet-container p-8 print:p-0 bg-white flex justify-center">
           
           {viewType === 'receipt' && (
             <div className="w-full max-w-3xl">

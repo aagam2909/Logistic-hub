@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import axios from 'axios';
 import { useReactToPrint } from 'react-to-print';
+import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 import { Link } from 'react-router-dom';
 import { Search, Filter, Printer, CheckCircle2, X, Edit, AlertCircle, CheckCircle, FileSignature, Lock, Save, PlusCircle, FileText, Receipt, Plus, Trash2, Undo2 } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
@@ -77,7 +78,7 @@ function TripHistory() {
   const [hReason, setHReason] = useState('');
 
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef });
+  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
 
   useEffect(() => {
     fetchHistory();
@@ -453,8 +454,8 @@ function TripHistory() {
                <button onClick={() => setReceiptModal({isOpen: false, trip: null})} className="p-2 hover:bg-gray-200 rounded-lg text-gray-500 transition cursor-pointer"><X className="h-5 w-5" /></button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 bg-gray-100">
-               <div ref={receiptRef} className="bg-white p-10 print:p-0 mx-auto shadow-sm border border-gray-200 rounded-xl">
+            <div className="flex-1 overflow-y-auto p-6 bg-gray-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
+               <div ref={receiptRef} className="print-sheet-container bg-white p-10 print:p-0 print:border-none print:shadow-none mx-auto shadow-sm border border-gray-200 rounded-xl">
                   
                   <div className="border-b-2 border-slate-900 pb-6 mb-8 flex justify-between items-end">
                       <div>
