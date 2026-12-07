@@ -1,0 +1,14 @@
+frontend/src/pages/Trips.jsx
+  h_b6895d6280a977 335-337,344,355-357,739
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "cc277b408c1d622eb2b5cca9f38eda9632bad114",
+  "prompts": {},
+  "humans": {
+    "h_b6895d6280a977": {
+      "author": "aagam2909 <aagamjain1325@gmail.com>"
+    }
+  }
+}
