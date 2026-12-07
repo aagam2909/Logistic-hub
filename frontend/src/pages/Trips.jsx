@@ -332,15 +332,16 @@ function Trips() {
   };
 
   const saveInlineTracking = async (trip, overrideLoc, overrideStatus) => {
-    const nextLoc = (overrideLoc !== undefined ? overrideLoc : (inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.source_city ?? '')).toUpperCase().trim();
-    const nextStatus = overrideStatus !== undefined ? overrideStatus : (inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'RUNNING');
+    if (savingTrackingId === trip.trip_id) return;
+    const nextLoc = String(overrideLoc !== undefined ? overrideLoc : (inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.source_city ?? '')).toUpperCase().trim();
+    const nextStatus = String(overrideStatus !== undefined ? overrideStatus : (inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'RUNNING'));
     setSavingTrackingId(trip.trip_id);
     try {
       await axios.put(`${API_BASE}/trips/${trip.trip_id}/tracking`, {
         tracking_location: nextLoc,
         tracking_status: nextStatus
       });
-      setTrips(prev => prev.map(t => t.trip_id === trip.trip_id ? {
+      setActiveTrips(prev => prev.map(t => t.trip_id === trip.trip_id ? {
         ...t,
         tracking_location: nextLoc,
         tracking_status: nextStatus,
@@ -351,7 +352,9 @@ function Trips() {
         setSavedTrackingId(curr => (curr === trip.trip_id ? null : curr));
       }, 2000);
     } catch (err) {
-      alert("Failed to save morning location.");
+      console.error("Failed to save morning location:", err);
+      const errDetail = err?.response?.data?.detail || err?.message || "Unknown error";
+      alert(`Failed to save morning location: ${errDetail}`);
     } finally {
       setSavingTrackingId(null);
     }
@@ -733,6 +736,7 @@ function Trips() {
                               />
                               <button
                                 type="button"
+                                onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => saveInlineTracking(trip)}
                                 disabled={savingTrackingId === trip.trip_id}
                                 title="Save Morning Location"
