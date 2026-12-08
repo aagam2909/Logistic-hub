@@ -1,0 +1,14 @@
+frontend/src/pages/Dashboard.jsx
+  h_b6895d6280a977 1149,1158-1162,1175-1228,1434-1439,1573-1583,1702-1704
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c2ccb15a35503e2efbf628764897e5fcbc8e3966",
+  "prompts": {},
+  "humans": {
+    "h_b6895d6280a977": {
+      "author": "aagam2909 <aagamjain1325@gmail.com>"
+    }
+  }
+}
