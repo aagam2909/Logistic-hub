@@ -1191,10 +1191,20 @@ function Dashboard() {
         csvData = sortedAssets.map(asset => {
           const cleanVN = String(asset.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
           const last4 = getLast4(asset.vehicle_number);
-          const activeTrip = active.find(t => {
+          const matchVehicle = (t) => {
             const tClean = String(t.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
             return tClean === cleanVN || (last4.length === 4 && getLast4(tClean) === last4);
-          });
+          };
+          const activeTrip = active.find(matchVehicle);
+          const latestHistoryTrip = !activeTrip
+            ? [...history]
+                .filter(matchVehicle)
+                .sort((a, b) => {
+                  const da = new Date(a.actual_delivery_date || a.trip_start_date || 0).getTime();
+                  const db = new Date(b.actual_delivery_date || b.trip_start_date || 0).getTime();
+                  return db !== da ? db - da : (b.trip_id || 0) - (a.trip_id || 0);
+                })[0]
+            : null;
           const tData = findTaabiMatch(taabiData, asset.vehicle_number);
           const fData = findTaabiMatch(taabiFuelV3, asset.vehicle_number);
 
@@ -1202,13 +1212,15 @@ function Dashboard() {
             ? tData.location
             : (tData.lat && tData.lng ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : '');
 
-          const mLocation = activeTrip?.location_source === 'GPS' && activeTrip?.tracking_location
-            ? activeTrip.tracking_location
-            : (gpsLoc || activeTrip?.tracking_location || activeTrip?.source_city || '');
+          const mLocation = activeTrip
+            ? (activeTrip.location_source === 'GPS' && activeTrip.tracking_location
+                ? activeTrip.tracking_location
+                : (gpsLoc || activeTrip.tracking_location || activeTrip.source_city || ''))
+            : (gpsLoc || latestHistoryTrip?.tracking_location || latestHistoryTrip?.destination_city || '');
 
           const status = activeTrip
             ? (activeTrip.tracking_status || 'RUNNING')
-            : (asset.status && asset.status !== 'Available' ? asset.status.toUpperCase() : 'WAIT FOR LOAD');
+            : (latestHistoryTrip?.tracking_status || (asset.status && asset.status !== 'Available' ? asset.status.toUpperCase() : 'WAIT FOR LOAD'));
 
           return {
             'V NO': last4 || asset.vehicle_number || '-',
@@ -1238,7 +1250,15 @@ function Dashboard() {
           const dLeft = trip.actual_delivery_date ? 'Complete' : (fuelLevel || '');
           const driverAdv = Math.round(km * 3.5);
 
-          const apiLocation = tData.lat ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : (trip.source_city || '-');
+          const advDetailsArr = parseJsonArraySafe(trip.advance_details);
+          const roadCashGiven = advDetailsArr.reduce((sum, a) => sum + parseFloat(a.amount || 0), 0);
+          const rawAdvPaid = roadCashGiven > 0 ? roadCashGiven : parseFloat(trip.adv_amt || 0);
+          const advPaid = rawAdvPaid > 0 ? parseFloat(rawAdvPaid.toFixed(2)) : (trip.driver_paid ? driverAdv : 0);
+          const advPending = Math.max(0, parseFloat((driverAdv - advPaid).toFixed(2)));
+
+          const apiLocation = (tData.location && tData.location !== 'Location Unavailable')
+            ? tData.location
+            : (tData.lat ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : (trip.source_city || '-'));
           const finalLocation = trip.tracking_location || apiLocation;
           const finalStatus = trip.tracking_status || 'RUNNING';
 
@@ -1257,8 +1277,8 @@ function Dashboard() {
             'L/R & PAPER CHECK': trip.lr_no || '-',
             'adv': driverAdv,
             'ADV ROUND OFF': driverAdv,
-            'Adv paid': trip.driver_paid ? driverAdv : 0,
-            'Adv pending': trip.driver_paid ? 0 : driverAdv,
+            'Adv paid': advPaid,
+            'Adv pending': advPending,
             'HSD': fData.fuelConsumed || dieselNeeded,
             'ALLOUN D HSD': dieselNeeded,
             'HSD IN TANK': dLeft,

@@ -794,6 +794,23 @@ def get_trip_history():
     res = [dict(zip([d[0] for d in cursor.description], row)) for row in cursor.fetchall()]
     cursor.close()
     conn.close()
+
+    try:
+        bulk_gps = get_bulk_taabi()
+    except Exception:
+        bulk_gps = {}
+
+    for trip in res:
+        gps_info = _find_in_bulk_map(bulk_gps, trip.get('vehicle_number', ''))
+        if gps_info and gps_info.get("location") and gps_info.get("location") != "Location Unavailable":
+            trip['tracking_location'] = gps_info["location"]
+            trip['location_source'] = 'GPS'
+        else:
+            has_manual = bool((trip.get('tracking_location') or '').strip())
+            trip['tracking_location'] = trip.get('tracking_location') or trip.get('destination_city')
+            trip['location_source'] = 'MANUAL' if has_manual else 'DEFAULT'
+        trip['tracking_status'] = trip.get('tracking_status') or 'WAIT FOR LOAD'
+
     return res
 
 @app.get("/trips/all")

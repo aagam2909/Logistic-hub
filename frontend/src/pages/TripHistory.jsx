@@ -3,12 +3,25 @@ import axios from 'axios';
 import { useReactToPrint } from 'react-to-print';
 import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
 import { Link } from 'react-router-dom';
-import { Search, Filter, Printer, CheckCircle2, X, Edit, AlertCircle, CheckCircle, FileSignature, Lock, Save, PlusCircle, FileText, Receipt, Plus, Trash2, Undo2 } from 'lucide-react';
+import { Search, Filter, Printer, CheckCircle2, X, Edit, AlertCircle, CheckCircle, FileSignature, Lock, Save, PlusCircle, FileText, Receipt, Plus, Trash2, Undo2, MapPin, Loader2 } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
 import { checkBillNoDuplicate } from '../utils/billCheck';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 const PRESET_BANKS = ['JTA 0706', 'JTA 0611', 'JFC 7734', 'JFC 1487'];
+const WAITING_TRACKING_STATUSES = [
+  "WAIT FOR LOAD",
+  "UNLOADING",
+  "UNDERMENT",
+  "WOD",
+  "OFFICE",
+  "VILLAGE",
+  "RUNNING",
+  "LOADING",
+  "EMPTY RUN",
+  "LOADED",
+  "HALTED"
+];
 
 function formatDate(dateStr) {
     if (!dateStr) return '-';
@@ -43,10 +56,16 @@ const Badge = ({ active, label, isWarning = false }) => (
 
 function TripHistory() {
   const [trips, setTrips] = useState([]);
+  const [activeVehicleSet, setActiveVehicleSet] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('newest');
   const [statusFilter, setStatusFilter] = useState('all');
+
+  const [inlineLocations, setInlineLocations] = useState({});
+  const [inlineStatuses, setInlineStatuses] = useState({});
+  const [savingTrackingId, setSavingTrackingId] = useState(null);
+  const [savedTrackingId, setSavedTrackingId] = useState(null);
 
   const [receiptModal, setReceiptModal] = useState({ isOpen: false, trip: null });
   const [editLogisticsModal, setEditLogisticsModal] = useState({ isOpen: false, tripData: null });
@@ -99,12 +118,50 @@ function TripHistory() {
 
   const fetchHistory = async () => {
     try {
-      const res = await axios.get(`${API_BASE}/trips/history`);
-      setTrips(Array.isArray(res.data) ? res.data : []);
+      const [histRes, activeRes] = await Promise.all([
+        axios.get(`${API_BASE}/trips/history`),
+        axios.get(`${API_BASE}/trips/active`).catch(() => ({ data: [] }))
+      ]);
+      setTrips(Array.isArray(histRes.data) ? histRes.data : []);
+      const activeList = Array.isArray(activeRes.data) ? activeRes.data : [];
+      const vSet = new Set();
+      activeList.forEach(t => {
+        const clean = String(t.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
+        if (clean) vSet.add(clean);
+      });
+      setActiveVehicleSet(vSet);
     } catch (err) {
       setTrips([]);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const saveInlineTracking = async (trip, overrideLoc, overrideStatus) => {
+    if (savingTrackingId === trip.trip_id) return;
+    const nextLoc = String(overrideLoc !== undefined ? overrideLoc : (inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.destination_city ?? '')).toUpperCase().trim();
+    const nextStatus = String(overrideStatus !== undefined ? overrideStatus : (inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'WAIT FOR LOAD'));
+    setSavingTrackingId(trip.trip_id);
+    try {
+      await axios.put(`${API_BASE}/trips/${trip.trip_id}/tracking`, {
+        tracking_location: nextLoc,
+        tracking_status: nextStatus
+      });
+      setTrips(prev => prev.map(t => t.trip_id === trip.trip_id ? {
+        ...t,
+        tracking_location: nextLoc,
+        tracking_status: nextStatus
+      } : t));
+      setSavedTrackingId(trip.trip_id);
+      setTimeout(() => {
+        setSavedTrackingId(curr => (curr === trip.trip_id ? null : curr));
+      }, 2000);
+    } catch (err) {
+      console.error("Failed to save morning location:", err);
+      const errDetail = err?.response?.data?.detail || err?.message || "Unknown error";
+      alert(`Failed to save morning location: ${errDetail}`);
+    } finally {
+      setSavingTrackingId(null);
     }
   };
 
@@ -289,6 +346,21 @@ function TripHistory() {
   if (sortBy === 'newest') processedTrips.sort((a, b) => new Date(b.actual_delivery_date || b.trip_start_date) - new Date(a.actual_delivery_date || a.trip_start_date));
   else if (sortBy === 'oldest') processedTrips.sort((a, b) => new Date(a.actual_delivery_date || a.trip_start_date) - new Date(b.actual_delivery_date || b.trip_start_date));
 
+  const latestCompletedTripIdByVehicle = {};
+  [...trips]
+    .sort((a, b) => {
+      const da = new Date(a.actual_delivery_date || a.trip_start_date || 0).getTime();
+      const db = new Date(b.actual_delivery_date || b.trip_start_date || 0).getTime();
+      if (db !== da) return db - da;
+      return (b.trip_id || 0) - (a.trip_id || 0);
+    })
+    .forEach(t => {
+      const cleanVN = String(t.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
+      if (cleanVN && !latestCompletedTripIdByVehicle[cleanVN]) {
+        latestCompletedTripIdByVehicle[cleanVN] = t.trip_id;
+      }
+    });
+
   const pendingBalance = statusModal.trip ? parseFloat(statusModal.trip?.balance_payment ?? statusModal.trip?.freight_amount ?? 0) : 0;
   const isCustomBank = finance.bank_account === '' || !PRESET_BANKS.includes(finance.bank_account);
   const totalFastagActual = finance.fastag_details.reduce((s, f) => s + parseFloat(f.amount || 0), 0);
@@ -361,13 +433,14 @@ function TripHistory() {
           <p className="p-10 text-center text-gray-500 font-medium">Loading completed trips...</p>
         ) : (
           <div className="overflow-x-auto w-full">
-            <table className="w-full text-left text-sm whitespace-nowrap min-w-[1000px]">
+            <table className="w-full text-left text-sm whitespace-nowrap min-w-[1150px]">
               <thead className="border-b bg-gray-50 text-gray-600 font-semibold">
                 <tr>
-                  <th className="p-4 w-1/5">Tracking No. / LR</th>
+                  <th className="p-4 w-1/6">Tracking No. / LR</th>
                   <th className="p-4 w-1/6">Vehicle & Party</th>
-                  <th className="p-4 w-1/5">Route & Date</th>
-                  <th className="p-4 w-1/5">Checklist Status</th>
+                  <th className="p-4 w-1/6">Route & Date</th>
+                  <th className="p-4 w-1/5">GPS / MORNING LOCATION</th>
+                  <th className="p-4 w-1/6">Checklist Status</th>
                   <th className="p-4 w-1/6 text-center">Actions</th>
                 </tr>
               </thead>
@@ -377,6 +450,9 @@ function TripHistory() {
                   const isFullyPaid = balance <= 0;
                   const isPartiallyPaid = !isFullyPaid && parseFloat(trip.adv_amt || 0) > 0;
                   const isFullyComplete = trip.trip_unloaded && isFullyPaid && trip.pod_status === 'Client Received';
+                  const cleanVN = String(trip.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
+                  const hasActiveTrip = activeVehicleSet.has(cleanVN);
+                  const isLatestForIdleTruck = !hasActiveTrip && latestCompletedTripIdByVehicle[cleanVN] === trip.trip_id;
 
                   return (
                     <tr key={trip.trip_id || `hist-${index}`} className={`transition-colors ${isFullyComplete ? 'bg-emerald-50/20 hover:bg-emerald-50/50' : 'hover:bg-gray-50'}`}>
@@ -400,6 +476,83 @@ function TripHistory() {
                       <td className="p-4">
                         <div className="font-medium text-gray-700">{trip.source_city} → {trip.destination_city}</div>
                         <div className="text-xs text-emerald-600 font-bold mt-0.5">Delivered: {formatDate(trip.actual_delivery_date)}</div>
+                      </td>
+                      <td className="p-4">
+                        {isLatestForIdleTruck ? (
+                          <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl flex flex-col gap-1.5 w-full min-w-[230px] max-w-[270px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider">M_Location</span>
+                                {trip.location_source === 'GPS' ? (
+                                  <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded uppercase">Live GPS</span>
+                                ) : (
+                                  <span className="text-[9px] font-extrabold bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded uppercase">Manual</span>
+                                )}
+                              </div>
+                              <select
+                                value={inlineStatuses[trip.trip_id] ?? trip.tracking_status ?? 'WAIT FOR LOAD'}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setInlineStatuses(prev => ({ ...prev, [trip.trip_id]: val }));
+                                  saveInlineTracking(trip, undefined, val);
+                                }}
+                                className="text-[11px] font-black text-slate-800 bg-white/80 border border-amber-300 rounded px-1.5 py-0.5 outline-none focus:ring-1 focus:ring-amber-400 cursor-pointer"
+                              >
+                                {WAITING_TRACKING_STATUSES.map(st => (
+                                  <option key={st} value={st}>{st}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <MapPin className="h-4 w-4 text-rose-500 shrink-0" />
+                              <input
+                                type="text"
+                                value={inlineLocations[trip.trip_id] ?? trip.tracking_location ?? trip.destination_city ?? ''}
+                                onChange={(e) => setInlineLocations(prev => ({ ...prev, [trip.trip_id]: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    saveInlineTracking(trip);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const draft = inlineLocations[trip.trip_id];
+                                  if (draft !== undefined && draft.trim().toUpperCase() !== (trip.tracking_location || '').trim().toUpperCase()) {
+                                    saveInlineTracking(trip);
+                                  }
+                                }}
+                                placeholder="Type morning location..."
+                                className="w-full bg-white border border-amber-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 uppercase placeholder:normal-case placeholder:font-normal focus:ring-2 focus:ring-amber-300 outline-none"
+                              />
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => saveInlineTracking(trip)}
+                                disabled={savingTrackingId === trip.trip_id}
+                                title="Save Morning Location"
+                                className={`p-1.5 rounded-lg border transition shrink-0 cursor-pointer ${
+                                  savedTrackingId === trip.trip_id
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-white hover:bg-amber-100 text-amber-800 border-amber-300'
+                                }`}
+                              >
+                                {savingTrackingId === trip.trip_id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : savedTrackingId === trip.trip_id ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Save className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        ) : hasActiveTrip ? (
+                          <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                            On Active Trip
+                          </span>
+                        ) : (
+                          <span className="text-xs text-gray-300">-</span>
+                        )}
                       </td>
                       <td className="p-4">
                         {isFullyComplete ? (
