@@ -1146,7 +1146,7 @@ function Dashboard() {
       });
       
       const targetTrips = applyDateAndStatusFilters(allTrips, active, history);
-      if (targetTrips.length === 0) {
+      if (exportType !== 'morning_sheet' && targetTrips.length === 0) {
         alert("No trips found for the selected period!");
         setLoading(false);
         setExportProgress(0);
@@ -1155,7 +1155,11 @@ function Dashboard() {
       }
 
       setExportProgress(65);
-      setExportStatusText(`Compiling ${targetTrips.length} rows for ${exportType === 'detailed' ? 'Orange Sheet' : 'Blue Sheet'}...`);
+      setExportStatusText(
+        exportType === 'morning_sheet'
+          ? `Compiling Morning Location Sheet for ${assets.length} vehicles...`
+          : `Compiling ${targetTrips.length} rows for ${exportType === 'detailed' ? 'Orange Sheet' : 'Blue Sheet'}...`
+      );
 
       let taabiData = {};
       let taabiFuelV3 = {};
@@ -1168,7 +1172,60 @@ function Dashboard() {
       const dateSuffix = dateFilterMode === 'range' ? `${filterStartDate}_to_${filterEndDate}` : (filterSingleDate || filterMonth || 'all');
       let filename = `Report_${exportType}_${dateSuffix}.csv`;
 
-      if (exportType === 'finance_ledger') {
+      if (exportType === 'morning_sheet') {
+        filename = `Morning_Location_Sheet_${dateSuffix}.csv`;
+        const getLast4 = (vn) => {
+          const digits = String(vn || '').replace(/\D/g, '');
+          return digits.length >= 4 ? digits.slice(-4) : String(vn || '').trim();
+        };
+        const findTaabiMatch = (mapObj, vn) => {
+          if (!mapObj || !vn) return {};
+          const clean = String(vn).replace(/[\s-]/g, '').toUpperCase();
+          if (mapObj[clean]) return mapObj[clean];
+          const last4 = getLast4(vn);
+          const matchedKey = Object.keys(mapObj).find(k => getLast4(k) === last4);
+          return matchedKey ? mapObj[matchedKey] : {};
+        };
+
+        const sortedAssets = [...assets].sort((a, b) => getLast4(a.vehicle_number).localeCompare(getLast4(b.vehicle_number)));
+        csvData = sortedAssets.map(asset => {
+          const cleanVN = String(asset.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
+          const last4 = getLast4(asset.vehicle_number);
+          const activeTrip = active.find(t => {
+            const tClean = String(t.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
+            return tClean === cleanVN || (last4.length === 4 && getLast4(tClean) === last4);
+          });
+          const tData = findTaabiMatch(taabiData, asset.vehicle_number);
+          const fData = findTaabiMatch(taabiFuelV3, asset.vehicle_number);
+
+          const gpsLoc = (tData.location && tData.location !== 'Location Unavailable')
+            ? tData.location
+            : (tData.lat && tData.lng ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : '');
+
+          const mLocation = activeTrip?.location_source === 'GPS' && activeTrip?.tracking_location
+            ? activeTrip.tracking_location
+            : (gpsLoc || activeTrip?.tracking_location || activeTrip?.source_city || '');
+
+          const status = activeTrip
+            ? (activeTrip.tracking_status || 'RUNNING')
+            : (asset.status && asset.status !== 'Available' ? asset.status.toUpperCase() : 'WAIT FOR LOAD');
+
+          return {
+            'V NO': last4 || asset.vehicle_number || '-',
+            'TAG': activeTrip?.owner_name || asset.owner_name || '',
+            'LOADING DATE': activeTrip?.trip_start_date ? formatDate(activeTrip.trip_start_date) : '',
+            'PARTY': activeTrip?.party_name || '',
+            'FROM': activeTrip?.source_city || '',
+            'TO': activeTrip?.destination_city || '',
+            'M LOCATION': mLocation,
+            'STATUS': status,
+            'YSD KMS': fData.yesterday_distance || '',
+            'REASON': activeTrip?.trip_remarks || ''
+          };
+        });
+      }
+
+      else if (exportType === 'finance_ledger') {
         filename = `Finance_Ledger_BLUE_${dateSuffix}.csv`;
         csvData = targetTrips.map((trip, idx) => {
           const cleanVN = (trip.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
@@ -1374,6 +1431,12 @@ function Dashboard() {
   };
 
   const getPreviewData = () => {
+    if (exportType === 'morning_sheet') {
+      return {
+        headers: ['V NO', 'TAG', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'M LOCATION', 'STATUS', 'YSD KMS', 'REASON'],
+        rows: [['1438', 'JTA', '04-12-2026', 'TCI SUPPLY', 'BANGALORE', 'PUNE', 'CHITRADURGA', 'RUNNING', '249', '']]
+      };
+    }
     if (exportType === 'finance_ledger') {
       return {
         headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'REASON', 'L/R & PAPER CHECK', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS'],
@@ -1508,6 +1571,17 @@ function Dashboard() {
             <div className="w-full md:w-1/3 bg-gray-50 border-r border-gray-200 p-5 flex flex-col gap-2 overflow-y-auto">
               <h3 className="font-bold text-gray-900 mb-2 uppercase text-xs tracking-wider">Select Report Template</h3>
               <div 
+                onClick={() => setExportType('morning_sheet')} 
+                className={`p-3.5 rounded-xl border-2 cursor-pointer transition flex items-start gap-3 ${exportType === 'morning_sheet' ? 'border-rose-500 bg-rose-50/60 shadow-sm' : 'border-gray-200 hover:bg-gray-100'}`}
+              >
+                <MapPin className={`h-5 w-5 mt-0.5 ${exportType === 'morning_sheet' ? 'text-rose-600' : 'text-gray-400'}`}/>
+                <div>
+                  <div className={`font-bold text-sm ${exportType === 'morning_sheet' ? 'text-rose-900' : 'text-gray-700'}`}>Morning Location Sheet (All Fleet)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">Daily 10-column sheet for ALL vehicles (V NO, TAG, LOADING DATE, PARTY, FROM, TO, M LOCATION, STATUS, YSD KMS, REASON)</div>
+                </div>
+              </div>
+
+              <div 
                 onClick={() => setExportType('detailed')} 
                 className={`p-3.5 rounded-xl border-2 cursor-pointer transition flex items-start gap-3 ${exportType === 'detailed' ? 'border-amber-500 bg-amber-50/60 shadow-sm' : 'border-gray-200 hover:bg-gray-100'}`}
               >
@@ -1625,7 +1699,9 @@ function Dashboard() {
                   className="px-6 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-sm transition flex items-center gap-2 cursor-pointer disabled:bg-emerald-400"
                 >
                   {exportProgress > 0 ? <Loader2 className="h-4 w-4 animate-spin"/> : <Download className="h-4 w-4"/>} 
-                  {exportProgress > 0 ? "Exporting..." : `Download ${exportType === 'detailed' ? 'Orange Sheet' : 'Blue Sheet'} CSV`}
+                  {exportProgress > 0
+                    ? "Exporting..."
+                    : `Download ${exportType === 'morning_sheet' ? 'Morning Location Sheet' : exportType === 'detailed' ? 'Orange Sheet' : exportType === 'finance_ledger' ? 'Blue Sheet' : 'Report'} CSV`}
                 </button>
               </div>
             </div>
