@@ -1231,8 +1231,10 @@ function Dashboard() {
             'TO': activeTrip?.destination_city || '',
             'M LOCATION': mLocation,
             'STATUS': status,
-            'YSD KMS': fData.yesterday_distance || '',
-            'REASON': activeTrip?.trip_remarks || ''
+            'YSD KMS': (fData.yesterday_distance && Number(fData.yesterday_distance) > 0)
+              ? fData.yesterday_distance
+              : (activeTrip?.yesterday_km || latestHistoryTrip?.yesterday_km || ''),
+            'REASON': activeTrip?.tracking_reason || activeTrip?.trip_remarks || latestHistoryTrip?.tracking_reason || ''
           };
         });
       }
@@ -1272,8 +1274,10 @@ function Dashboard() {
             'TOTAL KMS': km,
             'M LOCATION': finalLocation,
             'STATUS': finalStatus,
-            'YSD KMS': fData.yesterday_distance || '',
-            'REASON': '',
+            'YSD KMS': (fData.yesterday_distance && Number(fData.yesterday_distance) > 0)
+              ? fData.yesterday_distance
+              : (trip.yesterday_km || ''),
+            'REASON': trip.tracking_reason || '',
             'L/R & PAPER CHECK': trip.lr_no || '-',
             'adv': driverAdv,
             'ADV ROUND OFF': driverAdv,

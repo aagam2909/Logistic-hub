@@ -479,9 +479,9 @@ function TripHistory() {
                       </td>
                       <td className="p-4">
                         {isLatestForIdleTruck ? (
-                          <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl flex flex-col gap-1.5 w-full min-w-[230px] max-w-[270px]">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5">
+                          <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex flex-col gap-2 w-[290px]">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <div className="flex items-center gap-1.5 shrink-0">
                                 <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider">M_Location</span>
                                 {trip.location_source === 'GPS' ? (
                                   <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded uppercase">Live GPS</span>
@@ -496,14 +496,14 @@ function TripHistory() {
                                   setInlineStatuses(prev => ({ ...prev, [trip.trip_id]: val }));
                                   saveInlineTracking(trip, undefined, val);
                                 }}
-                                className="text-[11px] font-black text-slate-800 bg-white/80 border border-amber-300 rounded px-1.5 py-0.5 outline-none focus:ring-1 focus:ring-amber-400 cursor-pointer"
+                                className="min-w-0 max-w-[130px] text-[11px] font-black text-slate-800 bg-white border border-amber-300 rounded-md px-1.5 py-0.5 outline-none focus:ring-1 focus:ring-amber-400 cursor-pointer truncate"
                               >
                                 {WAITING_TRACKING_STATUSES.map(st => (
                                   <option key={st} value={st}>{st}</option>
                                 ))}
                               </select>
                             </div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
                               <MapPin className="h-4 w-4 text-rose-500 shrink-0" />
                               <input
                                 type="text"
@@ -522,7 +522,7 @@ function TripHistory() {
                                   }
                                 }}
                                 placeholder="Type morning location..."
-                                className="w-full bg-white border border-amber-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 uppercase placeholder:normal-case placeholder:font-normal focus:ring-2 focus:ring-amber-300 outline-none"
+                                className="min-w-0 flex-1 bg-white border border-amber-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 uppercase placeholder:normal-case placeholder:font-normal focus:ring-2 focus:ring-amber-300 outline-none"
                               />
                               <button
                                 type="button"

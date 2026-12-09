@@ -148,6 +148,8 @@ class DriverSettleUpdate(BaseModel):
 class TrackingUpdate(BaseModel):
     tracking_location: str
     tracking_status: str
+    yesterday_km: Optional[str] = ""
+    tracking_reason: Optional[str] = ""
 
 class DriverHisaabItem(BaseModel):
     amount: float
@@ -758,8 +760,26 @@ def get_active_trips():
     except Exception:
         bulk_gps = {}
 
+    ysd_map = {}
+    if bulk_gps:
+        def _fetch_ysd(vn):
+            gps_info = _find_in_bulk_map(bulk_gps, vn) or {}
+            internal_id = gps_info.get("internal_id")
+            if not internal_id:
+                return vn, 0
+            return vn, get_taabi_yesterday_distance(internal_id)
+
+        unique_vns = list({t.get('vehicle_number', '') for t in active_trips if t.get('vehicle_number')})
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                for vn, dist in executor.map(_fetch_ysd, unique_vns):
+                    ysd_map[vn] = dist
+        except Exception as e:
+            print(f"Active YSD fetch error: {e}")
+
     for trip in active_trips:
-        gps_info = _find_in_bulk_map(bulk_gps, trip.get('vehicle_number', ''))
+        vn = trip.get('vehicle_number', '')
+        gps_info = _find_in_bulk_map(bulk_gps, vn)
         if gps_info and gps_info.get("location") and gps_info.get("location") != "Location Unavailable":
             trip['tracking_location'] = gps_info["location"]
             trip['location_source'] = 'GPS'
@@ -767,6 +787,17 @@ def get_active_trips():
             has_manual = bool((trip.get('tracking_location') or '').strip())
             trip['tracking_location'] = trip.get('tracking_location') or trip.get('source_city')
             trip['location_source'] = 'MANUAL' if has_manual else 'DEFAULT'
+
+        taabi_ysd = ysd_map.get(vn)
+        if taabi_ysd and float(taabi_ysd) > 0:
+            trip['yesterday_km'] = str(taabi_ysd)
+            trip['ysd_source'] = 'GPS'
+        else:
+            has_manual_ysd = bool(str(trip.get('yesterday_km') or '').strip())
+            trip['yesterday_km'] = str(trip.get('yesterday_km') or '')
+            trip['ysd_source'] = 'MANUAL' if has_manual_ysd else 'DEFAULT'
+
+        trip['tracking_reason'] = trip.get('tracking_reason') or ''
         trip['tracking_status'] = trip.get('tracking_status') or 'RUNNING'
 
     return active_trips
@@ -929,6 +960,8 @@ def ensure_tracking_columns():
         cursor = conn.cursor()
         cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_location TEXT;")
         cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_status VARCHAR(50) DEFAULT 'RUNNING';")
+        cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS yesterday_km VARCHAR(50);")
+        cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_reason TEXT;")
         conn.commit()
         cursor.close()
         conn.close()
@@ -941,7 +974,10 @@ def update_trip_tracking(trip_id: int, data: TrackingUpdate, request: Request):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("UPDATE trips SET tracking_location = %s, tracking_status = %s WHERE trip_id = %s", (data.tracking_location, data.tracking_status, trip_id))
+        cursor.execute(
+            "UPDATE trips SET tracking_location = %s, tracking_status = %s, yesterday_km = %s, tracking_reason = %s WHERE trip_id = %s",
+            (data.tracking_location, data.tracking_status, data.yesterday_km or "", data.tracking_reason or "", trip_id)
+        )
         cursor.execute("SAVEPOINT log_sp")
         try:
             cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Tracking Updated", f"Trip {trip_id}: {data.tracking_location} ({data.tracking_status})", current_user))
@@ -953,7 +989,13 @@ def update_trip_tracking(trip_id: int, data: TrackingUpdate, request: Request):
             except Exception:
                 cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
         conn.commit()
-        return {"status": "Success", "tracking_location": data.tracking_location, "tracking_status": data.tracking_status}
+        return {
+            "status": "Success",
+            "tracking_location": data.tracking_location,
+            "tracking_status": data.tracking_status,
+            "yesterday_km": data.yesterday_km or "",
+            "tracking_reason": data.tracking_reason or ""
+        }
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
