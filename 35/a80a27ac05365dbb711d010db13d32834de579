@@ -1,0 +1,20 @@
+backend/main.py
+  h_b6895d6280a977 151-152,763-779,781-782,790-800,963-964,977-980,992-998
+frontend/src/pages/Dashboard.jsx
+  h_b6895d6280a977 1234-1237,1277-1280
+frontend/src/pages/TripHistory.jsx
+  h_b6895d6280a977 482-484,499,506,525
+frontend/src/pages/Trips.jsx
+  h_b6895d6280a977 96-97,336,340-341,346-348,354-357,701-703,718,725,744,767-817
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "35a80a27ac05365dbb711d010db13d32834de579",
+  "prompts": {},
+  "humans": {
+    "h_b6895d6280a977": {
+      "author": "aagam2909 <aagamjain1325@gmail.com>"
+    }
+  }
+}
