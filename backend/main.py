@@ -160,26 +160,111 @@ class DriverHisaabItem(BaseModel):
     reason: Optional[str] = ""
     employee: Optional[str] = ""
 
-def reverse_geocode(lat, lng):
-    if not lat or not lng:
+_geocode_cache = {}
+
+def _strip_plus_code(text: str) -> str:
+    if not text:
         return ""
+    cleaned = re.sub(r'^[A-Z0-9]{4,8}\+[A-Z0-9]{2,4}[,\s]*', '', str(text).strip())
+    cleaned = re.sub(r',?\s*\b\d{6}\b,?\s*India$', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r',?\s*India$', '', cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" ,")
+
+def _format_taabi_dev_address(dev: dict) -> str:
+    if not dev:
+        return ""
+    addr = _strip_plus_code(dev.get("address") or "")
+    city = str(dev.get("city") or "").strip()
+    state = str(dev.get("state") or "").strip()
+    if addr:
+        parts = [p.strip() for p in addr.split(",") if p.strip()]
+        # Keep the last up to 3 geographic parts (area/sub-district, city, state)
+        if len(parts) > 3:
+            parts = parts[-3:]
+        return ", ".join(parts)
+    if city and state:
+        return f"{city}, {state}"
+    return city or state
+
+def reverse_geocode(lat, lng, fallback_dev: dict = None):
+    if not lat or not lng:
+        return _format_taabi_dev_address(fallback_dev)
+    try:
+        cache_key = (round(float(lat), 3), round(float(lng), 3))
+    except (TypeError, ValueError):
+        return _format_taabi_dev_address(fallback_dev)
+
+    if cache_key in _geocode_cache:
+        return _geocode_cache[cache_key]
+
+    resolved = ""
+
+    # 1. Google Maps Geocoding API (clean area, locality, district, state — no plus codes)
     if GOOGLE_MAPS_API_KEY:
         try:
             url = f"https://maps.googleapis.com/maps/api/geocode/json?latlng={lat},{lng}&key={GOOGLE_MAPS_API_KEY}"
             response = requests.get(url, timeout=5).json()
             if response.get('status') == 'OK' and response.get('results'):
-                return response['results'][0]['formatted_address']
+                comps = response['results'][0].get('address_components') or []
+                picked = []
+                for wanted_type in (
+                    'sublocality_level_1',
+                    'locality',
+                    'administrative_area_level_3',
+                    'administrative_area_level_1',
+                    'administrative_area_level_2',
+                ):
+                    for c in comps:
+                        if wanted_type in (c.get('types') or []):
+                            name = str(c.get('long_name') or '').strip()
+                            if name and name not in picked and not re.match(r'^[A-Z0-9]{4,8}\+[A-Z0-9]{2,4}$', name):
+                                picked.append(name)
+                            break
+                    if len(picked) >= 3:
+                        break
+                resolved = ", ".join(picked) if picked else _strip_plus_code(response['results'][0].get('formatted_address', ''))
             else:
                 print(f"Google Maps Geocoding Error: {response.get('status')} - {response.get('error_message')}")
         except Exception as e:
             print(f"Google Maps Geocoding Exception: {e}")
-    try:
-        nom_url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}"
-        nom_res = requests.get(nom_url, headers={"User-Agent": "JFC-Logistics-Hub/1.0", "Accept-Language": "en"}, timeout=5).json()
-        if nom_res.get("display_name"):
-            return nom_res["display_name"]
-    except Exception as e:
-        print(f"Nominatim Geocoding Exception: {e}")
+
+    # 2. Fallback to Taabi's built-in area/city/state if available
+    if not resolved and fallback_dev:
+        resolved = _format_taabi_dev_address(fallback_dev)
+
+    # 3. Fallback to BigDataCloud (free, fast, no API key needed)
+    if not resolved:
+        try:
+            bdc_url = f"https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat}&longitude={lng}&localityLanguage=en"
+            bdc = requests.get(bdc_url, timeout=5).json()
+            parts = []
+            for k in ("locality", "city", "principalSubdivision"):
+                val = str(bdc.get(k) or "").strip()
+                if val and val not in parts:
+                    parts.append(val)
+            if parts:
+                resolved = ", ".join(parts[:3])
+        except Exception as e:
+            print(f"BigDataCloud Geocoding Exception: {e}")
+
+    # 4. Fallback to OpenStreetMap Nominatim
+    if not resolved:
+        try:
+            nom_url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}"
+            nom_res = requests.get(nom_url, headers={"User-Agent": "JFC-Logistics-Hub/1.0", "Accept-Language": "en"}, timeout=5).json()
+            addr_obj = nom_res.get("address") or {}
+            parts = []
+            for k in ("suburb", "village", "town", "city", "state_district", "state"):
+                val = str(addr_obj.get(k) or "").strip()
+                if val and val not in parts:
+                    parts.append(val)
+            resolved = ", ".join(parts[:3]) if parts else (nom_res.get("display_name") or "")
+        except Exception as e:
+            print(f"Nominatim Geocoding Exception: {e}")
+
+    if resolved:
+        _geocode_cache[cache_key] = resolved
+        return resolved
     return f"Lat: {lat}, Lng: {lng}"
 
 def _parse_taabi_coord(val):
@@ -222,7 +307,6 @@ def _taabi_graphql_post(query: str, variables: dict, timeout: int = 15):
     
     response = requests.post(url, json=payload, headers=headers, timeout=timeout)
     if response.status_code in (401, 403):
-        # Retry with raw token in case Taabi expects raw token without 'Bearer '
         headers["Authorization"] = TAABI_API_KEY.replace("Bearer ", "").replace("bearer ", "")
         response = requests.post(url, json=payload, headers=headers, timeout=timeout)
     return response.json()
@@ -231,14 +315,14 @@ def get_taabi_live_data(vehicle_number):
     if not TAABI_API_KEY:
         return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "API Key Missing", "location": ""}
 
-    query = "query getAllDeviceLocations($configs: Configs) { devices: getAllDeviceLocations(configs: $configs) { vehicleNumber, speed, haltStatus, latitude, longitude, fuelValueLtrs, adblue_level } }"
+    query = "query getAllDeviceLocations($configs: Configs) { devices: getAllDeviceLocations(configs: $configs) { vehicleNumber, uniqueId, speed, haltStatus, latitude, longitude, fuelValueLtrs, adblue_level, address, city, state } }"
     try:
         resp_json = _taabi_graphql_post(query, {"configs": {}}, timeout=15)
         if resp_json.get("errors"):
             errs = resp_json.get("errors")
             print(f"Taabi Live Data GraphQL Errors ({vehicle_number}): {errs}")
             err_msg = str(errs[0].get("message", "Taabi API Error")) if isinstance(errs, list) and errs else str(errs)
-            if "UNAUTHENTICATED" in err_msg.upper() or response.status_code in (400, 401, 403):
+            if "UNAUTHENTICATED" in err_msg.upper():
                 return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "GPS Auth Error (Refresh Taabi Key)", "location": "", "error": err_msg}
         devices = (resp_json.get("data") or {}).get("devices") or []
         if not devices:
@@ -265,9 +349,9 @@ def get_taabi_live_data(vehicle_number):
             lat = _parse_taabi_coord(matched_dev.get('latitude') if matched_dev.get('latitude') is not None else matched_dev.get('lat'))
             lng = _parse_taabi_coord(matched_dev.get('longitude') if matched_dev.get('longitude') is not None else matched_dev.get('lng'))
             has_coords = lat is not None and lng is not None and lat != 0.0 and lng != 0.0
-            loc_str = reverse_geocode(lat, lng) if has_coords else ""
+            loc_str = reverse_geocode(lat, lng, matched_dev) if has_coords else _format_taabi_dev_address(matched_dev)
             return {
-                "internal_id": matched_dev.get('vehicleNumber') or matched_dev.get('vehicle_number') or vehicle_number,
+                "internal_id": matched_dev.get('uniqueId') or matched_dev.get('vehicleNumber') or matched_dev.get('vehicle_number') or vehicle_number,
                 "speed": matched_dev.get('speed') or 0,
                 "lat": lat if has_coords else None,
                 "lng": lng if has_coords else None,
@@ -283,7 +367,7 @@ def get_taabi_live_data(vehicle_number):
         return {"internal_id": vehicle_number, "speed": 0, "lat": None, "lng": None, "fuel_level": "N/A", "urea_level": "N/A", "status": "Offline", "location": ""}
 
 def get_taabi_yesterday_distance(internal_device_id: str):
-    if not TAABI_API_KEY:
+    if not TAABI_API_KEY or not internal_device_id:
         return 0
     try:
         ist = timezone(timedelta(hours=5, minutes=30))
@@ -291,10 +375,10 @@ def get_taabi_yesterday_distance(internal_device_id: str):
         today_midnight = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
         yesterday_midnight = today_midnight - timedelta(days=1)
         
-        from_time = int(yesterday_midnight.timestamp() * 1000)
-        to_time = int((today_midnight - timedelta(seconds=1)).timestamp() * 1000)
+        from_time = int(yesterday_midnight.timestamp())
+        to_time = int((today_midnight - timedelta(seconds=1)).timestamp())
 
-        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Long!, $toTime: Long!, $timezone: String, $isEstimatedLoss: Boolean) {
+        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Int!, $toTime: Int!, $timezone: String, $isEstimatedLoss: Boolean) {
             getFuelData: getFuelDataV3(uniqueid: $uniqueid, fromTime: $fromTime, toTime: $toTime, timezone: $timezone, isEstimatedLoss: $isEstimatedLoss) {
                 distance
             }
@@ -310,35 +394,38 @@ def get_taabi_yesterday_distance(internal_device_id: str):
         resp_json = _taabi_graphql_post(query, variables, timeout=10)
         data = resp_json.get("data") or {}
         if data and data.get("getFuelData"):
-            return data["getFuelData"].get("distance", 0)
+            dist = float(data["getFuelData"].get("distance", 0) or 0)
+            # Guard against raw lifetime odometer readings returned when daily delta is unavailable
+            if 0 < dist <= 2500:
+                return round(dist, 1)
         return 0
     except Exception as e:
         print(f"YSD Distance Error: {e}")
         return 0
         
 def get_taabi_fuel_analytics(internal_device_id: str, start_date, end_date):
-    if not TAABI_API_KEY:
+    if not TAABI_API_KEY or not internal_device_id:
         return {}
     try:
         if isinstance(start_date, datetime):
-            from_time = int(start_date.timestamp() * 1000)
+            from_time = int(start_date.timestamp())
         elif isinstance(start_date, date):
-            from_time = int(datetime.combine(start_date, datetime.min.time()).timestamp() * 1000)
+            from_time = int(datetime.combine(start_date, datetime.min.time()).timestamp())
         elif isinstance(start_date, str):
-            from_time = int(datetime.strptime(start_date[:10], "%Y-%m-%d").timestamp() * 1000)
+            from_time = int(datetime.strptime(start_date[:10], "%Y-%m-%d").timestamp())
         else:
-            from_time = int((time.time() - (86400 * 7)) * 1000)
+            from_time = int(time.time()) - (86400 * 7)
 
         if end_date and isinstance(end_date, datetime):
-            to_time = int(end_date.timestamp() * 1000)
+            to_time = int(end_date.timestamp())
         elif end_date and isinstance(end_date, date):
-            to_time = int(datetime.combine(end_date, datetime.max.time()).timestamp() * 1000)
+            to_time = int(datetime.combine(end_date, datetime.max.time()).timestamp())
         elif end_date and isinstance(end_date, str):
-            to_time = int(datetime.combine(datetime.strptime(end_date[:10], "%Y-%m-%d"), datetime.max.time()).timestamp() * 1000)
+            to_time = int(datetime.combine(datetime.strptime(end_date[:10], "%Y-%m-%d"), datetime.max.time()).timestamp())
         else:
-            to_time = int(time.time() * 1000)
+            to_time = int(time.time())
 
-        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Long!, $toTime: Long!, $timezone: String, $isEstimatedLoss: Boolean) {
+        query = """query GetFuelDataV3($uniqueid: String!, $fromTime: Int!, $toTime: Int!, $timezone: String, $isEstimatedLoss: Boolean) {
             getFuelData: getFuelDataV3(uniqueid: $uniqueid, fromTime: $fromTime, toTime: $toTime, timezone: $timezone, isEstimatedLoss: $isEstimatedLoss) {
                 fuelConsumed mileage distance refuelVolume pilfregeVolume noOfRefuels noOfPilfreges
                 events { refuelEvents { alertvalue start_address eventstarttime } pilferageEvents { alertvalue start_address eventstarttime } }
@@ -363,11 +450,15 @@ def get_bulk_taabi():
     query getAllDeviceLocations($configs: Configs) {
         devices: getAllDeviceLocations(configs: $configs) {
             vehicleNumber
+            uniqueId
             fuelValueLtrs
             speed
             haltStatus
             latitude
             longitude
+            address
+            city
+            state
         }
     }
     """
@@ -384,9 +475,9 @@ def get_bulk_taabi():
             lat = _parse_taabi_coord(dev.get('latitude') if dev.get('latitude') is not None else dev.get('lat'))
             lng = _parse_taabi_coord(dev.get('longitude') if dev.get('longitude') is not None else dev.get('lng'))
             has_coords = lat is not None and lng is not None and lat != 0.0 and lng != 0.0
-            loc_str = reverse_geocode(lat, lng) if has_coords else "Location Unavailable"
+            loc_str = reverse_geocode(lat, lng, dev) if has_coords else (_format_taabi_dev_address(dev) or "Location Unavailable")
             return clean_vn, {
-                "internal_id": raw_vn or clean_vn,
+                "internal_id": dev.get('uniqueId') or raw_vn or clean_vn,
                 "fuel": dev.get('fuelValueLtrs', 'N/A'),
                 "speed": dev.get('speed', 0),
                 "status": "Halted" if dev.get('haltStatus') else "Moving",

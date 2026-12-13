@@ -5,7 +5,7 @@ import {
   Truck, Users, MapPin, Receipt, ArrowRight, Loader2, AlertCircle, 
   X, Download, FileSpreadsheet, FileText, BriefcaseBusiness, Settings2, 
   Table, Navigation, CheckCircle2, Compass, ArrowLeft, Printer, Eye, Calculator,
-  Calendar, Wallet, Banknote, Scale
+  Calendar, Wallet, Banknote, Scale, ChevronDown
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
 import ActivityLog from '../utils/ActivityLog';
@@ -1056,21 +1056,61 @@ function Dashboard() {
     pendingPods: 0 
   });
   const [allTripsList, setAllTripsList] = useState([]);
+  const [allAssets, setAllAssets] = useState([]);
   const [recentTrips, setRecentTrips] = useState([]);
   const [expiringDrivers, setExpiringDrivers] = useState([]);
+
+  const getTodayLocalISO = () => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  };
+  const todayISO = getTodayLocalISO();
+  const monthStartISO = `${todayISO.slice(0, 8)}01`;
+
+  // Morning Sheet Date & Truck Selection (remembered in localStorage)
+  const MORNING_TRUCKS_STORAGE_KEY = 'jfc_morning_sheet_selected_trucks';
+  const [morningSheetDate, setMorningSheetDate] = useState(todayISO);
+  const [morningTruckDropdownOpen, setMorningTruckDropdownOpen] = useState(false);
+  const [morningTruckSearch, setMorningTruckSearch] = useState('');
+  const [morningSelectedTrucks, setMorningSelectedTrucks] = useState(() => {
+    try {
+      const saved = localStorage.getItem('jfc_morning_sheet_selected_trucks');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return null;
+  });
 
   // Date Filtering States
   const [exportType, setExportType] = useState('detailed'); // 'detailed' = Orange, 'finance_ledger' = Blue
   const [customStatus, setCustomStatus] = useState('All');
   const [dateFilterMode, setDateFilterMode] = useState('range');
-  const [filterStartDate, setFilterStartDate] = useState('2026-08-01');
-  const [filterEndDate, setFilterEndDate] = useState('2026-10-31');
-  const [filterSingleDate, setFilterSingleDate] = useState('');
-  const [filterMonth, setFilterMonth] = useState('2026-10');
+  const [filterStartDate, setFilterStartDate] = useState(monthStartISO);
+  const [filterEndDate, setFilterEndDate] = useState(todayISO);
+  const [filterSingleDate, setFilterSingleDate] = useState(todayISO);
+  const [filterMonth, setFilterMonth] = useState(todayISO.slice(0, 7));
 
   useEffect(() => { 
     fetchDashboardData(); 
   }, []);
+
+  const normalizeTruckPlate = (vn) => String(vn || '').replace(/[\s-]/g, '').toUpperCase();
+  const getLast4Plate = (vn) => {
+    const digits = String(vn || '').replace(/\D/g, '');
+    return digits.length >= 4 ? digits.slice(-4) : String(vn || '').trim();
+  };
+
+  const updateMorningSelectedTrucks = (nextList) => {
+    setMorningSelectedTrucks(nextList);
+    try {
+      localStorage.setItem(MORNING_TRUCKS_STORAGE_KEY, JSON.stringify(nextList));
+    } catch {}
+  };
 
   const fetchDashboardData = async () => {
     try {
@@ -1086,6 +1126,12 @@ function Dashboard() {
       const drivers = Array.isArray(driversRes.data) ? driversRes.data : [];
       const activeTrips = Array.isArray(activeTripsRes.data) ? activeTripsRes.data : [];
       const allTrips = Array.isArray(allTripsRes.data) ? allTripsRes.data : [];
+
+      setAllAssets(assets);
+      setMorningSelectedTrucks(prev => {
+        if (prev !== null) return prev;
+        return assets.map(a => normalizeTruckPlate(a.vehicle_number)).filter(Boolean);
+      });
 
       setStats({ 
         activeTrucks: assets.filter(a => a.current_status === 'In-Transit').length, 
@@ -1172,33 +1218,63 @@ function Dashboard() {
       const dateSuffix = dateFilterMode === 'range' ? `${filterStartDate}_to_${filterEndDate}` : (filterSingleDate || filterMonth || 'all');
       let filename = `Report_${exportType}_${dateSuffix}.csv`;
 
-      if (exportType === 'morning_sheet') {
-        filename = `Morning_Location_Sheet_${dateSuffix}.csv`;
-        const getLast4 = (vn) => {
-          const digits = String(vn || '').replace(/\D/g, '');
-          return digits.length >= 4 ? digits.slice(-4) : String(vn || '').trim();
-        };
-        const findTaabiMatch = (mapObj, vn) => {
-          if (!mapObj || !vn) return {};
-          const clean = String(vn).replace(/[\s-]/g, '').toUpperCase();
-          if (mapObj[clean]) return mapObj[clean];
-          const last4 = getLast4(vn);
-          const matchedKey = Object.keys(mapObj).find(k => getLast4(k) === last4);
-          return matchedKey ? mapObj[matchedKey] : {};
-        };
+      const findTaabiMatch = (mapObj, vn) => {
+        if (!mapObj || !vn) return {};
+        const clean = normalizeTruckPlate(vn);
+        if (mapObj[clean]) return mapObj[clean];
+        const last4 = getLast4Plate(vn);
+        const matchedKey = Object.keys(mapObj).find(k => getLast4Plate(k) === last4);
+        return matchedKey ? mapObj[matchedKey] : {};
+      };
 
-        const sortedAssets = [...assets].sort((a, b) => getLast4(a.vehicle_number).localeCompare(getLast4(b.vehicle_number)));
+      const isReadableLocation = (loc) => Boolean(loc && loc !== 'Location Unavailable' && !String(loc).startsWith('Lat:'));
+
+      if (exportType === 'morning_sheet') {
+        const targetMorningDate = morningSheetDate || todayISO;
+        const isTodaySheet = targetMorningDate === todayISO;
+        filename = `Morning_Location_Sheet_${targetMorningDate}.csv`;
+
+        const selectedSet = Array.isArray(morningSelectedTrucks)
+          ? new Set(morningSelectedTrucks.map(normalizeTruckPlate))
+          : null;
+
+        if (selectedSet && selectedSet.size === 0) {
+          alert("Please select at least one truck from the dropdown for the Morning Location Sheet.");
+          setLoading(false);
+          setExportProgress(0);
+          setExportStatusText('');
+          return;
+        }
+
+        const sortedAssets = [...assets]
+          .filter(a => !selectedSet || selectedSet.has(normalizeTruckPlate(a.vehicle_number)))
+          .sort((a, b) => getLast4Plate(a.vehicle_number).localeCompare(getLast4Plate(b.vehicle_number)));
+
+        const allCombinedTrips = [...active, ...history];
+
         csvData = sortedAssets.map(asset => {
-          const cleanVN = String(asset.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
-          const last4 = getLast4(asset.vehicle_number);
+          const cleanVN = normalizeTruckPlate(asset.vehicle_number);
+          const last4 = getLast4Plate(asset.vehicle_number);
           const matchVehicle = (t) => {
-            const tClean = String(t.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
-            return tClean === cleanVN || (last4.length === 4 && getLast4(tClean) === last4);
+            const tClean = normalizeTruckPlate(t.vehicle_number);
+            return tClean === cleanVN || (last4.length === 4 && getLast4Plate(tClean) === last4);
           };
-          const activeTrip = active.find(matchVehicle);
+
+          const activeTrip = isTodaySheet
+            ? active.find(matchVehicle)
+            : allCombinedTrips
+                .filter(matchVehicle)
+                .filter(t => {
+                  const sDate = String(t.trip_start_date || '').slice(0, 10);
+                  const eDate = String(t.actual_delivery_date || '').slice(0, 10);
+                  return sDate && sDate <= targetMorningDate && (!eDate || eDate >= targetMorningDate);
+                })
+                .sort((a, b) => (b.trip_id || 0) - (a.trip_id || 0))[0];
+
           const latestHistoryTrip = !activeTrip
             ? [...history]
                 .filter(matchVehicle)
+                .filter(t => isTodaySheet || String(t.actual_delivery_date || t.trip_start_date || '').slice(0, 10) <= targetMorningDate)
                 .sort((a, b) => {
                   const da = new Date(a.actual_delivery_date || a.trip_start_date || 0).getTime();
                   const db = new Date(b.actual_delivery_date || b.trip_start_date || 0).getTime();
@@ -1208,15 +1284,13 @@ function Dashboard() {
           const tData = findTaabiMatch(taabiData, asset.vehicle_number);
           const fData = findTaabiMatch(taabiFuelV3, asset.vehicle_number);
 
-          const gpsLoc = (tData.location && tData.location !== 'Location Unavailable')
-            ? tData.location
-            : (tData.lat && tData.lng ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : '');
+          const gpsLoc = isTodaySheet && isReadableLocation(tData.location) ? tData.location : '';
 
           const mLocation = activeTrip
-            ? (activeTrip.location_source === 'GPS' && activeTrip.tracking_location
+            ? (activeTrip.location_source === 'GPS' && isReadableLocation(activeTrip.tracking_location)
                 ? activeTrip.tracking_location
-                : (gpsLoc || activeTrip.tracking_location || activeTrip.source_city || ''))
-            : (gpsLoc || latestHistoryTrip?.tracking_location || latestHistoryTrip?.destination_city || '');
+                : (gpsLoc || (isReadableLocation(activeTrip.tracking_location) ? activeTrip.tracking_location : '') || activeTrip.source_city || ''))
+            : (gpsLoc || (isReadableLocation(latestHistoryTrip?.tracking_location) ? latestHistoryTrip.tracking_location : '') || latestHistoryTrip?.destination_city || '');
 
           const status = activeTrip
             ? (activeTrip.tracking_status || 'RUNNING')
@@ -1231,7 +1305,7 @@ function Dashboard() {
             'TO': activeTrip?.destination_city || '',
             'M LOCATION': mLocation,
             'STATUS': status,
-            'YSD KMS': (fData.yesterday_distance && Number(fData.yesterday_distance) > 0)
+            'YSD KMS': (isTodaySheet && fData.yesterday_distance && Number(fData.yesterday_distance) > 0)
               ? fData.yesterday_distance
               : (activeTrip?.yesterday_km || latestHistoryTrip?.yesterday_km || ''),
             'REASON': activeTrip?.tracking_reason || activeTrip?.trip_remarks || latestHistoryTrip?.tracking_reason || ''
@@ -1242,9 +1316,8 @@ function Dashboard() {
       else if (exportType === 'finance_ledger') {
         filename = `Finance_Ledger_BLUE_${dateSuffix}.csv`;
         csvData = targetTrips.map((trip, idx) => {
-          const cleanVN = (trip.vehicle_number || '').replace(/[\s-]/g, '').toUpperCase();
-          const tData = taabiData[cleanVN] || {};
-          const fData = taabiFuelV3[cleanVN] || {};
+          const tData = findTaabiMatch(taabiData, trip.vehicle_number);
+          const fData = findTaabiMatch(taabiFuelV3, trip.vehicle_number);
           const km = parseFloat(trip.total_km) || 0;
           const mileage = parseFloat(trip.mileage) || 5.5;
           const dieselNeeded = km > 0 ? parseFloat((km / mileage).toFixed(2)) : 0;
@@ -1258,10 +1331,8 @@ function Dashboard() {
           const advPaid = rawAdvPaid > 0 ? parseFloat(rawAdvPaid.toFixed(2)) : (trip.driver_paid ? driverAdv : 0);
           const advPending = Math.max(0, parseFloat((driverAdv - advPaid).toFixed(2)));
 
-          const apiLocation = (tData.location && tData.location !== 'Location Unavailable')
-            ? tData.location
-            : (tData.lat ? `Lat: ${tData.lat}, Lng: ${tData.lng}` : (trip.source_city || '-'));
-          const finalLocation = trip.tracking_location || apiLocation;
+          const apiLocation = isReadableLocation(tData.location) ? tData.location : (trip.source_city || '-');
+          const finalLocation = isReadableLocation(trip.tracking_location) ? trip.tracking_location : apiLocation;
           const finalStatus = trip.tracking_status || 'RUNNING';
 
           return {
@@ -1464,7 +1535,7 @@ function Dashboard() {
     if (exportType === 'finance_ledger') {
       return {
         headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'REASON', 'L/R & PAPER CHECK', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS'],
-        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1050', 'Lat: 21.14, Lng: 78.95', 'RUNNING', '', '', '-', '3675', '3675', '3675', '0', '190.91', '190.91', '58.4', '', '', '', '', '']]
+        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1050', 'Hingna, Nagpur, Maharashtra', 'RUNNING', '', '', '-', '3675', '3675', '3675', '0', '190.91', '190.91', '58.4', '', '', '', '', '']]
       };
     }
     return {
@@ -1662,28 +1733,187 @@ function Dashboard() {
                   </button>
                 </div>
 
-                <div>
-                  <label className="text-xs font-bold text-gray-700 block mb-1">Status Filter</label>
-                  <select value={customStatus} onChange={e => setCustomStatus(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white">
-                    <option value="All">All Historical Trips</option>
-                    <option value="Active">Only Active / In-Transit Trips</option>
-                    <option value="Completed">Only Completed / Delivered Trips</option>
-                  </select>
-                </div>
+                {exportType === 'morning_sheet' ? (() => {
+                  const sortedModalAssets = [...allAssets].sort((a, b) => getLast4Plate(a.vehicle_number).localeCompare(getLast4Plate(b.vehicle_number)));
+                  const selectedTruckSet = morningSelectedTrucks === null
+                    ? new Set(sortedModalAssets.map(a => normalizeTruckPlate(a.vehicle_number)).filter(Boolean))
+                    : new Set(morningSelectedTrucks.map(normalizeTruckPlate));
+                  const filteredModalAssets = sortedModalAssets.filter(a => {
+                    if (!morningTruckSearch.trim()) return true;
+                    const q = morningTruckSearch.toLowerCase();
+                    return String(a.vehicle_number || '').toLowerCase().includes(q) || String(a.driver_name || '').toLowerCase().includes(q);
+                  });
 
-                <div className="bg-slate-50 border p-4 rounded-xl space-y-3">
-                  <label className="text-xs font-bold text-slate-800 uppercase block">Date Range Filter</label>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">From Date</span>
-                      <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                  const toggleTruck = (vn) => {
+                    const norm = normalizeTruckPlate(vn);
+                    const next = selectedTruckSet.has(norm)
+                      ? [...selectedTruckSet].filter(x => x !== norm)
+                      : [...selectedTruckSet, norm];
+                    updateMorningSelectedTrucks(next);
+                  };
+
+                  const selectAllTrucks = () => {
+                    updateMorningSelectedTrucks(sortedModalAssets.map(a => normalizeTruckPlate(a.vehicle_number)).filter(Boolean));
+                  };
+
+                  const clearAllTrucks = () => {
+                    updateMorningSelectedTrucks([]);
+                  };
+
+                  const selectInTransitOnly = () => {
+                    const inTransit = sortedModalAssets
+                      .filter(a => a.current_status === 'In-Transit')
+                      .map(a => normalizeTruckPlate(a.vehicle_number))
+                      .filter(Boolean);
+                    updateMorningSelectedTrucks(inTransit);
+                  };
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="bg-slate-50 border border-gray-200 p-3.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <label className="text-xs font-bold text-slate-800 uppercase block">Report Date</label>
+                          <span className="text-[11px] text-gray-500">Defaults to today&apos;s date ({formatDate(todayISO)}). Select any date to export that day&apos;s trips.</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="date"
+                            value={morningSheetDate}
+                            onChange={(e) => setMorningSheetDate(e.target.value || todayISO)}
+                            className="border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 bg-white outline-none focus:ring-2 focus:ring-rose-200"
+                          />
+                          {morningSheetDate !== todayISO && (
+                            <button
+                              type="button"
+                              onClick={() => setMorningSheetDate(todayISO)}
+                              className="px-2.5 py-1.5 bg-slate-900 text-white text-[11px] font-bold rounded-lg cursor-pointer"
+                            >
+                              Today
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="bg-rose-50/50 border border-rose-200 p-4 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <label className="text-xs font-bold text-rose-950 uppercase block">Truck Selection (Remembered)</label>
+                            <span className="text-[11px] text-rose-700">Uncheck dummy or non-working trucks once — saved automatically for future exports.</span>
+                          </div>
+                        <span className="text-[11px] font-black bg-white border border-rose-200 text-rose-800 px-2.5 py-1 rounded-full whitespace-nowrap">
+                          {selectedTruckSet.size} / {sortedModalAssets.length} Selected
+                        </span>
+                      </div>
+
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setMorningTruckDropdownOpen(o => !o)}
+                          className="w-full flex items-center justify-between bg-white border border-rose-300 hover:border-rose-400 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-800 shadow-sm cursor-pointer transition"
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            <Truck className="h-4 w-4 text-rose-600 shrink-0" />
+                            {selectedTruckSet.size === 0
+                              ? "No trucks selected — click to choose"
+                              : selectedTruckSet.size === sortedModalAssets.length
+                                ? `All ${sortedModalAssets.length} Fleet Vehicles Selected`
+                                : `${selectedTruckSet.size} Trucks Selected (${sortedModalAssets.filter(a => selectedTruckSet.has(normalizeTruckPlate(a.vehicle_number))).slice(0, 4).map(a => getLast4Plate(a.vehicle_number)).join(', ')}${selectedTruckSet.size > 4 ? '...' : ''})`}
+                          </span>
+                          <ChevronDown className={`h-4 w-4 text-gray-500 transition-transform ${morningTruckDropdownOpen ? 'rotate-180' : ''}`} />
+                        </button>
+
+                        {morningTruckDropdownOpen && (
+                          <div className="mt-2 bg-white border border-gray-200 rounded-xl shadow-lg p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <input
+                                type="text"
+                                value={morningTruckSearch}
+                                onChange={(e) => setMorningTruckSearch(e.target.value)}
+                                placeholder="Search truck (e.g. 1438, RJ14)..."
+                                className="flex-1 min-w-[160px] border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:ring-2 focus:ring-rose-200"
+                              />
+                              <div className="flex items-center gap-1.5 text-[11px]">
+                                <button type="button" onClick={selectAllTrucks} className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg cursor-pointer">Select All</button>
+                                <button type="button" onClick={selectInTransitOnly} className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold rounded-lg cursor-pointer">Active Only</button>
+                                <button type="button" onClick={clearAllTrucks} className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-lg cursor-pointer">Clear</button>
+                              </div>
+                            </div>
+
+                            <div className="max-h-48 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-lg">
+                              {filteredModalAssets.map((asset) => {
+                                const norm = normalizeTruckPlate(asset.vehicle_number);
+                                const isChecked = selectedTruckSet.has(norm);
+                                return (
+                                  <label
+                                    key={asset.vehicle_number}
+                                    className={`flex items-center justify-between px-3 py-2 text-xs cursor-pointer transition ${isChecked ? 'bg-rose-50/40' : 'hover:bg-gray-50'}`}
+                                  >
+                                    <span className="flex items-center gap-2.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        onChange={() => toggleTruck(asset.vehicle_number)}
+                                        className="h-4 w-4 rounded border-gray-300 text-rose-600 cursor-pointer"
+                                      />
+                                      <span className="font-black text-slate-900">{getLast4Plate(asset.vehicle_number)}</span>
+                                      <span className="text-gray-500 font-medium">{asset.vehicle_number}</span>
+                                    </span>
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                      asset.current_status === 'In-Transit'
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : 'bg-gray-100 text-gray-600'
+                                    }`}>
+                                      {asset.current_status || 'Available'}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                              {filteredModalAssets.length === 0 && (
+                                <div className="p-4 text-center text-xs text-gray-400">No matching vehicles found.</div>
+                              )}
+                            </div>
+
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => setMorningTruckDropdownOpen(false)}
+                                className="px-3 py-1 bg-slate-900 text-white text-[11px] font-bold rounded-lg cursor-pointer"
+                              >
+                                Done
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      </div>
                     </div>
+                  );
+                })() : (
+                  <>
                     <div>
-                      <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">To Date</span>
-                      <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                      <label className="text-xs font-bold text-gray-700 block mb-1">Status Filter</label>
+                      <select value={customStatus} onChange={e => setCustomStatus(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white">
+                        <option value="All">All Historical Trips</option>
+                        <option value="Active">Only Active / In-Transit Trips</option>
+                        <option value="Completed">Only Completed / Delivered Trips</option>
+                      </select>
                     </div>
-                  </div>
-                </div>
+
+                    <div className="bg-slate-50 border p-4 rounded-xl space-y-3">
+                      <label className="text-xs font-bold text-slate-800 uppercase block">Date Range Filter</label>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">From Date</span>
+                          <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                        </div>
+                        <div>
+                          <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">To Date</span>
+                          <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 <div className="border border-gray-200 rounded-lg p-2.5 bg-gray-50 text-[10px] font-mono overflow-x-auto">
                   <span className="font-bold text-gray-600 block mb-1">Export Columns ({preview.headers.length} Columns):</span>
