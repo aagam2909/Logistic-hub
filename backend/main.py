@@ -12,6 +12,7 @@ import requests
 import shutil
 import json
 import time
+import threading
 import concurrent.futures
 import pandas as pd
 from dotenv import load_dotenv
@@ -38,6 +39,10 @@ app.add_middleware(
 )
 
 os.makedirs("uploads", exist_ok=True)
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 
 def safe_float(val):
     try:
@@ -170,21 +175,63 @@ def _strip_plus_code(text: str) -> str:
     cleaned = re.sub(r',?\s*India$', '', cleaned, flags=re.IGNORECASE)
     return cleaned.strip(" ,")
 
+_bulk_taabi_lock = threading.Lock()
+_bulk_taabi_cache = {"ts": 0.0, "data": {}}
+_BULK_TAABI_TTL = 60.0
+
+_ysd_cache_lock = threading.Lock()
+_ysd_cache = {"date": "", "ts": 0.0, "data": {}, "refreshing": False}
+_YSD_CACHE_TTL = 900.0
+
+def _trigger_ysd_refresh_async(vehicle_numbers, bulk_gps, today_ist_str):
+    with _ysd_cache_lock:
+        if _ysd_cache.get("refreshing"):
+            return
+        _ysd_cache["refreshing"] = True
+
+    def _worker():
+        try:
+            def _fetch_one(vn):
+                gps_info = _find_in_bulk_map(bulk_gps, vn) or {}
+                internal_id = gps_info.get("internal_id")
+                if not internal_id:
+                    return vn, 0
+                return vn, get_taabi_yesterday_distance(internal_id)
+
+            new_data = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                for vn, dist in executor.map(_fetch_one, vehicle_numbers):
+                    new_data[vn] = dist
+            with _ysd_cache_lock:
+                if _ysd_cache.get("date") != today_ist_str:
+                    _ysd_cache["data"] = {}
+                _ysd_cache["date"] = today_ist_str
+                _ysd_cache["ts"] = time.time()
+                _ysd_cache["data"].update(new_data)
+        except Exception as e:
+            print(f"Background YSD refresh error: {e}")
+        finally:
+            with _ysd_cache_lock:
+                _ysd_cache["refreshing"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
 def _format_taabi_dev_address(dev: dict) -> str:
     if not dev:
         return ""
     addr = _strip_plus_code(dev.get("address") or "")
     city = str(dev.get("city") or "").strip()
     state = str(dev.get("state") or "").strip()
-    if addr:
-        parts = [p.strip() for p in addr.split(",") if p.strip()]
-        # Keep the last up to 3 geographic parts (area/sub-district, city, state)
+    if addr and "unnamed location" not in addr.lower():
+        parts = [p.strip() for p in addr.split(",") if p.strip() and "unnamed location" not in p.lower()]
         if len(parts) > 3:
             parts = parts[-3:]
-        return ", ".join(parts)
-    if city and state:
-        return f"{city}, {state}"
-    return city or state
+        if parts:
+            return ", ".join(parts)
+    clean_city = "" if "unnamed location" in city.lower() else city
+    if clean_city and state:
+        return f"{clean_city}, {state}"
+    return clean_city or state
 
 def reverse_geocode(lat, lng, fallback_dev: dict = None):
     if not lat or not lng:
@@ -309,7 +356,10 @@ def _taabi_graphql_post(query: str, variables: dict, timeout: int = 15):
     if response.status_code in (401, 403):
         headers["Authorization"] = TAABI_API_KEY.replace("Bearer ", "").replace("bearer ", "")
         response = requests.post(url, json=payload, headers=headers, timeout=timeout)
-    return response.json()
+    try:
+        return response.json()
+    except ValueError:
+        return {}
 
 def get_taabi_live_data(vehicle_number):
     if not TAABI_API_KEY:
@@ -391,7 +441,7 @@ def get_taabi_yesterday_distance(internal_device_id: str):
             "timezone": "Asia/Kolkata", 
             "isEstimatedLoss": False 
         }
-        resp_json = _taabi_graphql_post(query, variables, timeout=10)
+        resp_json = _taabi_graphql_post(query, variables, timeout=5)
         data = resp_json.get("data") or {}
         if data and data.get("getFuelData"):
             dist = float(data["getFuelData"].get("distance", 0) or 0)
@@ -446,6 +496,11 @@ def get_taabi_fuel_analytics(internal_device_id: str, start_date, end_date):
 def get_bulk_taabi():
     if not TAABI_API_KEY:
         return {}
+    now_ts = time.time()
+    with _bulk_taabi_lock:
+        if _bulk_taabi_cache["data"] and (now_ts - _bulk_taabi_cache["ts"]) < _BULK_TAABI_TTL:
+            return _bulk_taabi_cache["data"]
+
     query = """
     query getAllDeviceLocations($configs: Configs) {
         devices: getAllDeviceLocations(configs: $configs) {
@@ -463,19 +518,23 @@ def get_bulk_taabi():
     }
     """
     try:
-        resp_json = _taabi_graphql_post(query, {"configs": {}}, timeout=10)
+        resp_json = _taabi_graphql_post(query, {"configs": {}}, timeout=12)
         if resp_json.get("errors"):
             print(f"Taabi Bulk GraphQL Errors: {resp_json.get('errors')}")
         devices = (resp_json.get("data") or {}).get("devices") or []
         fuel_map = {}
-        
+
         def process_device(dev):
             raw_vn = dev.get('vehicleNumber') or dev.get('vehicle_number') or ''
             clean_vn = re.sub(r'[^A-Za-z0-9]', '', str(raw_vn)).upper()
             lat = _parse_taabi_coord(dev.get('latitude') if dev.get('latitude') is not None else dev.get('lat'))
             lng = _parse_taabi_coord(dev.get('longitude') if dev.get('longitude') is not None else dev.get('lng'))
             has_coords = lat is not None and lng is not None and lat != 0.0 and lng != 0.0
-            loc_str = reverse_geocode(lat, lng, dev) if has_coords else (_format_taabi_dev_address(dev) or "Location Unavailable")
+            loc_str = _format_taabi_dev_address(dev)
+            if not loc_str and has_coords:
+                loc_str = reverse_geocode(lat, lng, dev)
+            if not loc_str:
+                loc_str = "Location Unavailable"
             return clean_vn, {
                 "internal_id": dev.get('uniqueId') or raw_vn or clean_vn,
                 "fuel": dev.get('fuelValueLtrs', 'N/A'),
@@ -490,11 +549,16 @@ def get_bulk_taabi():
             results = executor.map(process_device, devices)
             for clean_vn, data in results:
                 fuel_map[clean_vn] = data
-                
+
+        if fuel_map:
+            with _bulk_taabi_lock:
+                _bulk_taabi_cache["ts"] = time.time()
+                _bulk_taabi_cache["data"] = fuel_map
+
         return fuel_map
     except Exception as e:
         print(f"Taabi API Error: {e}")
-        return {}
+        return _bulk_taabi_cache["data"] or {}
     
 @app.get("/taabi/bulk-fuel-active")
 def get_bulk_fuel_active():
@@ -514,7 +578,11 @@ def get_bulk_fuel_active():
         data = get_taabi_fuel_analytics(internal_id, s_date, None)
         if not isinstance(data, dict):
             data = {}
-        data['yesterday_distance'] = get_taabi_yesterday_distance(internal_id)
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today_ist_str = datetime.now(ist).strftime("%Y-%m-%d")
+        with _ysd_cache_lock:
+            cached_val = _ysd_cache["data"].get(vn) if _ysd_cache.get("date") == today_ist_str else None
+        data['yesterday_distance'] = cached_val if cached_val is not None else get_taabi_yesterday_distance(internal_id)
         return vn, data
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
@@ -853,20 +921,19 @@ def get_active_trips():
 
     ysd_map = {}
     if bulk_gps:
-        def _fetch_ysd(vn):
-            gps_info = _find_in_bulk_map(bulk_gps, vn) or {}
-            internal_id = gps_info.get("internal_id")
-            if not internal_id:
-                return vn, 0
-            return vn, get_taabi_yesterday_distance(internal_id)
-
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today_ist_str = datetime.now(ist).strftime("%Y-%m-%d")
+        now_ts = time.time()
         unique_vns = list({t.get('vehicle_number', '') for t in active_trips if t.get('vehicle_number')})
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-                for vn, dist in executor.map(_fetch_ysd, unique_vns):
-                    ysd_map[vn] = dist
-        except Exception as e:
-            print(f"Active YSD fetch error: {e}")
+
+        with _ysd_cache_lock:
+            same_day = (_ysd_cache["date"] == today_ist_str)
+            fresh = same_day and (now_ts - _ysd_cache["ts"]) < _YSD_CACHE_TTL
+            ysd_map = dict(_ysd_cache["data"]) if same_day else {}
+
+        missing_vns = [vn for vn in unique_vns if vn not in ysd_map]
+        if not fresh or missing_vns:
+            _trigger_ysd_refresh_async(missing_vns if fresh else unique_vns, bulk_gps, today_ist_str)
 
     for trip in active_trips:
         vn = trip.get('vehicle_number', '')
