@@ -1,7 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import axios from 'axios';
-import { useReactToPrint } from 'react-to-print';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 import { Link } from 'react-router-dom';
 import { Search, Filter, Printer, CheckCircle2, X, Edit, AlertCircle, CheckCircle, FileSignature, Lock, Save, PlusCircle, FileText, Receipt, Plus, Trash2, Undo2, MapPin, Loader2 } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
@@ -97,7 +96,7 @@ function TripHistory() {
   const [hReason, setHReason] = useState('');
 
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
+  const handlePrint = useA4Print({ contentRef: receiptRef });
 
   useEffect(() => {
     fetchHistory();

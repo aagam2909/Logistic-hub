@@ -7,9 +7,8 @@ import {
   Table, Navigation, CheckCircle2, Compass, ArrowLeft, Printer, Eye, Calculator,
   Calendar, Wallet, Banknote, Scale, ChevronDown
 } from 'lucide-react';
-import { useReactToPrint } from 'react-to-print';
 import ActivityLog from '../utils/ActivityLog';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
@@ -249,10 +248,9 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   const firstVehicle = (inputTrips[0]?.vehicle_number || '').toUpperCase().trim();
   const isMultiInput = inputTrips.length > 1;
 
-  const handlePrint = useReactToPrint({
+  const handlePrint = useA4Print({
     contentRef: receiptRef,
-    documentTitle: isMultiInput ? `Combined_Running_Sheet_${firstVehicle}` : `Running_Sheet_${firstVehicle}`,
-    pageStyle: A4_PRINT_PAGE_STYLE
+    documentTitle: isMultiInput ? `Combined_Running_Sheet_${firstVehicle}` : `Running_Sheet_${firstVehicle}`
   });
 
   const tripIdsKey = inputTrips.map(t => t.trip_id).join(',');

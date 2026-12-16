@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
-import { useReactToPrint } from 'react-to-print';
 import { Printer, Search, FileText, Receipt, Loader2, Plus, Trash2, PlusCircle, X, Save } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog'; 
 import { checkBillNoDuplicate } from '../utils/billCheck';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -74,10 +73,7 @@ function Finance() {
   const [hReason, setHReason] = useState('');
 
   const printRef = useRef(null);
-  const handlePrint = useReactToPrint({ 
-    contentRef: printRef,
-    pageStyle: A4_PRINT_PAGE_STYLE
-  });
+  const handlePrint = useA4Print({ contentRef: printRef });
 
   useEffect(() => {
     axios.get(`${API_BASE}/trips/all`)
@@ -656,8 +652,9 @@ function Finance() {
                                     value={billPartyName} 
                                     onChange={(e) => setBillPartyName(e.target.value.toUpperCase())} 
                                     placeholder="ENTER CLIENT / PARTY NAME" 
-                                    className="w-full font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 print:border-none print:appearance-none p-0 text-[12px] leading-tight" 
+                                    className="w-full font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 p-0 text-[12px] leading-tight print:hidden" 
                                   />
+                                  <div className="hidden print:block font-bold uppercase text-[12px] leading-tight break-words">{billPartyName}</div>
                                   <datalist id="bill-parties-dropdown-fin">
                                       {partyList.map((p, idx) => (
                                           <option key={idx} value={p}>{p}</option>
@@ -671,8 +668,9 @@ function Finance() {
                                     value={billPartyCity} 
                                     onChange={(e) => setBillPartyCity(e.target.value.toUpperCase())} 
                                     placeholder="CITY, STATE (e.g. BAHRAICH, RAJ.)" 
-                                    className="w-full font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 print:border-none print:appearance-none p-0 text-[12px] leading-tight" 
+                                    className="w-full font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 p-0 text-[12px] leading-tight print:hidden" 
                                   />
+                                  <div className="hidden print:block font-bold uppercase text-[12px] leading-tight break-words">{billPartyCity}</div>
                               </div>
 
                               <div className="flex items-center gap-1 mt-2">
@@ -682,8 +680,9 @@ function Finance() {
                                     value={billPartyGst} 
                                     onChange={(e) => setBillPartyGst(e.target.value.toUpperCase())} 
                                     placeholder="ENTER PARTY GST NUMBER" 
-                                    className="flex-1 font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 print:border-none print:appearance-none p-0 text-[12px]" 
+                                    className="flex-1 font-bold uppercase outline-none bg-transparent border-b border-dashed border-gray-300 focus:border-blue-500 p-0 text-[12px] print:hidden" 
                                   />
+                                  <span className="hidden print:inline font-bold uppercase text-[12px]">{billPartyGst}</span>
                               </div>
 
                               <p className="font-bold">STATE: RAJASTHAN / STATE CODE: 08</p>

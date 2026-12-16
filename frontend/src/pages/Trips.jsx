@@ -5,8 +5,7 @@ import {
   Trash2, CheckCircle2, Navigation, MapPin, Loader2, Calendar, Truck,
   Plus, CheckSquare
 } from 'lucide-react';
-import { useReactToPrint } from 'react-to-print';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -118,7 +117,7 @@ function Trips() {
   });
   
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
+  const handlePrint = useA4Print({ contentRef: receiptRef });
 
   useEffect(() => { 
     fetchAllData();

@@ -2,8 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useLocation, Link } from 'react-router-dom';
 import { Users, Search, Plus, Phone, FileSignature, MapPin, Trash2, Edit, Printer, X, Receipt, IndianRupee, AlertCircle, CheckCircle } from 'lucide-react';
-import { useReactToPrint } from 'react-to-print';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
@@ -32,7 +31,7 @@ function DriversHistory() {
   const [bulkHisaab, setBulkHisaab] = useState({});
 
   const receiptRef = useRef(null);
-  const handlePrint = useReactToPrint({ contentRef: receiptRef, pageStyle: A4_PRINT_PAGE_STYLE });
+  const handlePrint = useA4Print({ contentRef: receiptRef });
 
   useEffect(() => { fetchDrivers(); }, []);
 

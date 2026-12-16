@@ -1,11 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
-import { useReactToPrint } from 'react-to-print';
 import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
 import { Search, MapPin, Truck, Navigation, AlertCircle, Loader2, Droplet, ShieldAlert, BadgeInfo, Printer } from 'lucide-react';
-import { A4_PRINT_PAGE_STYLE } from '../utils/printStyles';
+import { useA4Print } from '../utils/printStyles';
 
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
@@ -39,10 +38,9 @@ function Track() {
   const [currentAddress, setCurrentAddress] = useState('');
 
   const printRef = useRef();
-  const handlePrint = useReactToPrint({
+  const handlePrint = useA4Print({
     contentRef: printRef,
-    documentTitle: "Trip_Tracking_Report",
-    pageStyle: A4_PRINT_PAGE_STYLE
+    documentTitle: "Trip_Tracking_Report"
   });
 
   const parsedLat = parseFloat(tripDetails?.telemetry?.lat);
