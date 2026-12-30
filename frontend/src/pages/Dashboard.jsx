@@ -5,7 +5,7 @@ import {
   Truck, Users, MapPin, Receipt, ArrowRight, Loader2, AlertCircle, 
   X, Download, FileSpreadsheet, FileText, BriefcaseBusiness, Settings2, 
   Table, Navigation, CheckCircle2, Compass, ArrowLeft, Printer, Eye, Calculator,
-  Calendar, Wallet, Banknote, Scale, ChevronDown
+  Calendar, Wallet, Banknote, Scale, ChevronDown, UploadCloud
 } from 'lucide-react';
 import ActivityLog from '../utils/ActivityLog';
 import { useA4Print } from '../utils/printStyles';
@@ -33,29 +33,172 @@ function formatDateShort(dateStr) {
   return s;
 }
 
+const STATEMENT_FILE_REGEX = /\.(xlsx|xls|csv|zip)$/i;
+
+function isSupportedStatementFile(file) {
+  return STATEMENT_FILE_REGEX.test(String(file?.name || '').trim());
+}
+
+function getStatementFileKey(file) {
+  return `${file.name}__${file.size}__${file.lastModified}`;
+}
+
+function formatStatementFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n === 0) return '0.0 KB';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(0.1, n / 1024).toFixed(1)} KB`;
+}
+
+function formatInrAmount(val) {
+  const num = Number(val) || 0;
+  return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatOverwrittenDetail(item) {
+  if (typeof item === 'string') return item;
+  if (item && typeof item === 'object') {
+    if (item.message || item.detail || item.details || item.summary) {
+      return String(item.message || item.detail || item.details || item.summary);
+    }
+    const parts = [
+      item.vehicle || item.vehicle_number,
+      item.date,
+      item.category || item.type,
+      item.amount !== undefined && item.amount !== null && item.amount !== ''
+        ? `₹${formatInrAmount(item.amount)}`
+        : null,
+      item.old_trip_id || item.from_trip_id
+        ? `Trip #${item.old_trip_id || item.from_trip_id} → #${item.new_trip_id || item.to_trip_id || '?'}`
+        : item.trip_id
+        ? `Trip #${item.trip_id}`
+        : null,
+      item.place || item.plaza || item.pump || item.reason || item.note
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(' • ') : JSON.stringify(item);
+  }
+  return String(item ?? '');
+}
+
+function formatUnmatchedVehicleLine(vehicleKey, stats) {
+  if (stats && typeof stats === 'object') {
+    const count = stats.count ?? stats.rows ?? stats.row_count ?? 0;
+    const totalVal =
+      stats.total ??
+      stats.total_amount ??
+      stats.amount ??
+      stats.total_rs ??
+      stats.sum ??
+      0;
+    const rowLabel = Number(count) === 1 ? 'row' : 'rows';
+    return `${vehicleKey}: ${count} ${rowLabel}, ₹${formatInrAmount(totalVal)}`;
+  }
+  if (typeof stats === 'number') {
+    const rowLabel = stats === 1 ? 'row' : 'rows';
+    return `${vehicleKey}: ${stats} ${rowLabel}`;
+  }
+  return `${vehicleKey}: ${String(stats ?? '')}`;
+}
+
+function getUnmatchedVehicleLines(unmatchedVehicles) {
+  if (Array.isArray(unmatchedVehicles)) {
+    return unmatchedVehicles.map((item, idx) =>
+      typeof item === 'object' && item !== null
+        ? formatUnmatchedVehicleLine(item.vehicle || item.vehicle_number || `Vehicle ${idx + 1}`, item)
+        : String(item)
+    );
+  }
+  if (unmatchedVehicles && typeof unmatchedVehicles === 'object') {
+    return Object.entries(unmatchedVehicles).map(([vehKey, stats]) =>
+      formatUnmatchedVehicleLine(vehKey, stats)
+    );
+  }
+  return [];
+}
+
 // --- 4-OPTION STATEMENT RECONCILER MODAL ---
 function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
   const [statementType, setStatementType] = useState('DIESEL');
   const [files, setFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [result, setResult] = useState(null);
+  const [showOverwrittenDetails, setShowOverwrittenDetails] = useState(true);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [fileError, setFileError] = useState('');
+  const fileInputRef = useRef(null);
 
   if (!isOpen) return null;
 
+  const handleClose = () => {
+    setFiles([]);
+    setFileError('');
+    setResult(null);
+    setShowOverwrittenDetails(true);
+    setIsDragOver(false);
+    onClose();
+  };
+
+  const addIncomingFiles = (incomingList) => {
+    if (uploading) return;
+    const incoming = Array.from(incomingList || []);
+    if (incoming.length === 0) return;
+
+    const accepted = [];
+    const rejectedNames = [];
+    for (const file of incoming) {
+      if (isSupportedStatementFile(file)) {
+        accepted.push(file);
+      } else {
+        rejectedNames.push(file.name || 'Unnamed file');
+      }
+    }
+
+    if (rejectedNames.length > 0) {
+      setFileError(`Unsupported file(s) skipped (only .xlsx, .xls, .csv, .zip allowed): ${rejectedNames.join(', ')}`);
+    } else {
+      setFileError('');
+    }
+
+    if (accepted.length > 0) {
+      setFiles((prev) => {
+        const seen = new Set(prev.map(getStatementFileKey));
+        const next = [...prev];
+        for (const file of accepted) {
+          const key = getStatementFileKey(file);
+          if (!seen.has(key)) {
+            seen.add(key);
+            next.push(file);
+          }
+        }
+        return next;
+      });
+      setResult(null);
+    }
+  };
+
+  const handleRemoveFile = (keyToRemove) => {
+    if (uploading) return;
+    setFiles((prev) => prev.filter((f) => getStatementFileKey(f) !== keyToRemove));
+  };
+
   const handleUpload = async () => {
-    if (files.length === 0) return alert("Please select an Excel or CSV file to upload.");
+    if (files.length === 0) return alert("Please select an Excel, CSV, or ZIP file to upload.");
     setUploading(true);
     setResult(null);
+    setFileError('');
 
     const formData = new FormData();
     formData.append("statement_type", statementType);
-    Array.from(files).forEach((f) => formData.append("files", f));
+    files.forEach((f) => formData.append("files", f));
 
     try {
       const res = await axios.post(`${API_BASE}/reconcile/upload-statements`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
       setResult(res.data.summary);
+      setShowOverwrittenDetails(true);
+      setFiles([]);
+      setFileError('');
       if (onSyncComplete) onSyncComplete();
     } catch (err) {
       alert(err.response?.data?.detail || "Upload failed. Check backend console.");
@@ -70,25 +213,25 @@ function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
         return {
           title: "Diesel Fuel Statements",
           desc: "Upload HPCL DriveTrack Plus or BPCL Sales Transaction Excel. Auto-extracts fuel pump name, liters, and transaction amount.",
-          hint: "Accepts: .xlsx, .xls"
+          hint: "Accepts: .xlsx, .xls, .zip"
         };
       case 'FASTAG':
         return {
           title: "FASTag Toll Statements",
           desc: "Upload NETC Toll Plaza Summary CSV, IDFC FASTag CSV/Excel, or ICICI Online Statement XLS.",
-          hint: "Accepts: .csv, .xls, .xlsx"
+          hint: "Accepts: .csv, .xls, .xlsx, .zip"
         };
       case 'OMNI':
         return {
           title: "Omni Card Statements",
           desc: "Upload OMNI CARD ADV. Excel. Auto-detects 4-digit truck numbers, expense categories (fooding, repairs, driver salary), and employee cards.",
-          hint: "Accepts: .xlsx (TrxnNotes, MakerName, Amount)"
+          hint: "Accepts: .xlsx, .zip (TrxnNotes, MakerName, Amount)"
         };
       case 'IFLEET':
         return {
           title: "I-Fleet Prepaid Wallet",
           desc: "Upload I FLEET P Excel. Tracks wallet loads added by Rohit Jain onto employee cards and refund/return withdrawals.",
-          hint: "Accepts: .xlsx (Add Money, Withdraw Balance)"
+          hint: "Accepts: .xlsx, .zip (Add Money, Withdraw Balance)"
         };
       default:
         return { title: "", desc: "", hint: "" };
@@ -96,15 +239,28 @@ function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
   };
 
   const currentInfo = getStatementInfo();
+  const unmatchedLines = getUnmatchedVehicleLines(result?.unmatched_vehicles);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative animate-in fade-in zoom-in-95">
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(false);
+      }}
+    >
+      <div className="bg-white rounded-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl relative animate-in fade-in zoom-in-95">
         <div className="flex justify-between items-center border-b pb-3 mb-4">
           <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
             <FileSpreadsheet className="h-5 w-5 text-indigo-600" /> Upload Statement & Reconcile
           </h3>
-          <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded cursor-pointer">
+          <button onClick={handleClose} className="p-1 text-gray-400 hover:text-gray-600 rounded cursor-pointer">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -153,36 +309,243 @@ function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
           <p className="text-gray-500 leading-relaxed text-[11px]">{currentInfo.desc}</p>
         </div>
 
-        <div className="border-2 border-dashed border-gray-300 rounded-xl p-6 text-center bg-gray-50 mb-4 hover:border-indigo-400 transition">
-          <input 
-            type="file" 
-            multiple 
-            accept=".csv,.xls,.xlsx"
-            onChange={(e) => setFiles(e.target.files)}
-            className="text-xs text-gray-500 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-900 file:text-white cursor-pointer"
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".xlsx,.xls,.csv,.zip"
+          disabled={uploading}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => {
+            addIncomingFiles(Array.from(e.target.files || []));
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+
+        <div
+          role="button"
+          tabIndex={uploading ? -1 : 0}
+          aria-disabled={uploading}
+          onClick={() => {
+            if (!uploading) fileInputRef.current?.click();
+          }}
+          onKeyDown={(e) => {
+            if (!uploading && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          onDragEnter={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!uploading) setIsDragOver(true);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.dataTransfer) {
+              e.dataTransfer.dropEffect = uploading ? 'none' : 'copy';
+            }
+            if (!uploading && !isDragOver) setIsDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              setIsDragOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDragOver(false);
+            if (uploading) return;
+            if (e.dataTransfer?.files?.length) {
+              addIncomingFiles(Array.from(e.dataTransfer.files));
+            }
+          }}
+          className={`border-2 border-dashed rounded-xl p-6 text-center mb-3 transition-all outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            uploading
+              ? 'border-gray-200 bg-gray-100 opacity-70 cursor-not-allowed'
+              : isDragOver
+              ? 'border-indigo-500 bg-indigo-50/70 scale-[1.01] cursor-copy'
+              : 'border-gray-300 bg-gray-50 hover:border-indigo-400 cursor-pointer'
+          }`}
+        >
+          <UploadCloud
+            className={`h-8 w-8 mx-auto mb-2 transition-colors ${
+              isDragOver && !uploading ? 'text-indigo-600' : 'text-gray-400'
+            }`}
           />
-          <p className="text-[11px] text-gray-400 mt-2">
-            {files.length > 0 ? `${files.length} file(s) selected` : currentInfo.hint}
+          <p className={`text-xs font-bold ${isDragOver && !uploading ? 'text-indigo-700' : 'text-slate-700'}`}>
+            {isDragOver && !uploading
+              ? 'Drop your Excel / CSV / ZIP file(s) here'
+              : 'Drag & drop your Excel / CSV / ZIP file(s) here'}
           </p>
+          <p className="text-[11px] text-gray-400 mt-1 mb-3">
+            {currentInfo.hint}
+          </p>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!uploading) fileInputRef.current?.click();
+            }}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-sm ${
+              uploading
+                ? 'bg-slate-400 text-white cursor-not-allowed'
+                : 'bg-slate-900 hover:bg-slate-800 text-white cursor-pointer'
+            }`}
+          >
+            Choose files
+          </button>
         </div>
 
+        {fileError && (
+          <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] text-rose-700 flex items-start gap-2 mb-3">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{fileError}</span>
+          </div>
+        )}
+
+        {files.length > 0 && (
+          <div className="mb-4">
+            <div className="flex items-center justify-between mb-1.5 px-0.5">
+              <span className="text-[11px] font-bold text-slate-600">
+                {files.length} file{files.length === 1 ? '' : 's'} ready to upload
+              </span>
+              {files.length >= 2 && (
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setFiles([]);
+                    setFileError('');
+                  }}
+                  className={`text-[11px] font-semibold transition ${
+                    uploading
+                      ? 'text-gray-400 cursor-not-allowed'
+                      : 'text-rose-600 hover:text-rose-700 hover:underline cursor-pointer'
+                  }`}
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+            <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+              {files.map((file) => {
+                const key = getStatementFileKey(file);
+                return (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs shadow-sm"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileSpreadsheet className="h-4 w-4 text-indigo-600 shrink-0" />
+                      <span className="font-semibold text-slate-800 truncate" title={file.name}>
+                        {file.name}
+                      </span>
+                      <span className="text-[10px] text-gray-400 shrink-0">
+                        ({formatStatementFileSize(file.size)})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploading}
+                      aria-label={`Remove ${file.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveFile(key);
+                      }}
+                      className={`p-1 rounded-lg transition shrink-0 ${
+                        uploading
+                          ? 'text-gray-300 cursor-not-allowed'
+                          : 'text-gray-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+                      }`}
+                      title="Remove file"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {result && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 mb-4">
-            <p className="font-bold flex items-center gap-1.5">
-              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              Imported {result.entries_added} entries successfully into receipts & ledgers.
-            </p>
-            {result.duplicates_skipped > 0 && (
-              <p className="text-emerald-700 mt-0.5">• {result.duplicates_skipped} duplicate entries safely skipped.</p>
+          <div className="space-y-2.5 mb-4">
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900">
+              <p className="font-bold flex items-center gap-1.5">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>
+                  {result.message || `Imported ${result.entries_added ?? 0} new, ${result.duplicates_overwritten || 0} duplicate(s) overwritten`}
+                </span>
+              </p>
+              {result.duplicates_skipped > 0 && (
+                <p className="text-emerald-700 mt-0.5">• {result.duplicates_skipped} duplicate entries safely skipped.</p>
+              )}
+            </div>
+
+            {result.duplicates_overwritten > 0 && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-bold flex items-center gap-1.5 text-amber-800">
+                    <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                    <span>
+                      Duplicate found — old entry removed &amp; overwritten on correct trip ({result.duplicates_overwritten})
+                    </span>
+                  </p>
+                  {Array.isArray(result.overwritten_details) && result.overwritten_details.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowOverwrittenDetails((prev) => !prev)}
+                      className="text-[11px] font-bold text-amber-800 hover:underline shrink-0 flex items-center gap-0.5 cursor-pointer"
+                    >
+                      {showOverwrittenDetails ? 'Hide' : `Details (${result.overwritten_details.length})`}
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showOverwrittenDetails ? 'rotate-180' : ''}`} />
+                    </button>
+                  )}
+                </div>
+                {showOverwrittenDetails && Array.isArray(result.overwritten_details) && result.overwritten_details.length > 0 && (
+                  <ul className="mt-2 max-h-36 overflow-y-auto space-y-1 pr-1 border-t border-amber-200/80 pt-2 text-[11px] text-amber-900">
+                    {result.overwritten_details.map((item, idx) => (
+                      <li key={idx} className="bg-white/70 border border-amber-200/60 rounded-lg px-2.5 py-1.5 leading-snug">
+                        {formatOverwrittenDetail(item)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             )}
+
             {result.unmatched_records > 0 && (
-              <p className="text-amber-700 mt-0.5">• {result.unmatched_records} entries had no matching vehicle in system.</p>
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900">
+                <p className="font-bold flex items-center gap-1.5 text-rose-800">
+                  <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+                  <span>
+                    {result.unmatched_records} unmatched record{result.unmatched_records === 1 ? '' : 's'} had no matching vehicle in system
+                  </span>
+                </p>
+                {unmatchedLines.length > 0 && (
+                  <ul className="mt-2 max-h-32 overflow-y-auto space-y-1 pr-1 border-t border-rose-200/80 pt-2 text-[11px] font-mono text-rose-900">
+                    {unmatchedLines.map((line, idx) => (
+                      <li key={idx} className="bg-white/70 border border-rose-200/60 rounded-lg px-2.5 py-1">
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             )}
           </div>
         )}
 
         <div className="flex justify-end gap-2 border-t pt-3">
-          <button onClick={onClose} className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl cursor-pointer">
+          <button onClick={handleClose} className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl cursor-pointer">
             Close
           </button>
           <button 
