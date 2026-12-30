@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
-import { Truck, Search, PlusCircle, Trash2, Edit, X, History, Filter } from 'lucide-react';
+import { Truck, Search, PlusCircle, Trash2, Edit, X, History, Filter, FileSpreadsheet, Loader2 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
@@ -16,6 +16,7 @@ function FleetRegistry() {
   
   const [historyModal, setHistoryModal] = useState({ isOpen: false, truckNo: '', history: [], loading: false });
   const [historyDateFilter, setHistoryDateFilter] = useState('All Time');
+  const [downloadingXlsx, setDownloadingXlsx] = useState(false);
   
   const [formData, setFormData] = useState({
     vehicle_number: '',
@@ -131,6 +132,48 @@ function FleetRegistry() {
       console.error("Error fetching truck history:", err);
       setHistoryModal({ isOpen: true, truckNo: vehicleNumber, history: [], loading: false });
       alert(err.response?.data?.detail || "Unable to load truck history.");
+    }
+  };
+
+  const handleDownloadVehicleXlsx = async (truckNo) => {
+    if (!truckNo || downloadingXlsx) return;
+    setDownloadingXlsx(true);
+    try {
+      const res = await axios.get(`${API_BASE}/export/vehicle-ledger-xlsx`, {
+        params: { vehicle_no: truckNo },
+        responseType: 'blob'
+      });
+      const cd = res.headers?.['content-disposition'] || '';
+      const fnameMatch = cd.match(/filename="?([^"]+)"?/i);
+      const cleanTag = String(truckNo).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      const filename = fnameMatch?.[1] || `Vehicle_Freight_Ledger_${cleanTag}.xlsx`;
+
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      let errMsg = err.message;
+      if (err.response?.data instanceof Blob) {
+        try {
+          const parsedErr = JSON.parse(await err.response.data.text());
+          if (parsedErr?.detail) errMsg = parsedErr.detail;
+        } catch (parseErr) {
+          console.error('Failed to parse error blob:', parseErr);
+        }
+      } else if (err.response?.data?.detail) {
+        errMsg = err.response.data.detail;
+      }
+      alert("Failed to download Excel: " + errMsg);
+    } finally {
+      setDownloadingXlsx(false);
     }
   };
 
@@ -378,21 +421,32 @@ function FleetRegistry() {
             <div className="flex-1 overflow-y-auto p-6 bg-white space-y-6">
                
                {/* HISTORY TABLE HEADER WITH FILTER */}
-               <div className="flex justify-between items-center border-b pb-3">
+               <div className="flex flex-wrap justify-between items-center gap-3 border-b pb-3">
                    <h4 className="font-bold text-lg text-slate-800">Complete Route Ledger</h4>
                    
-                   <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
-                       <Filter className="h-4 w-4 text-gray-500" />
-                       <select 
-                          value={historyDateFilter} 
-                          onChange={(e) => setHistoryDateFilter(e.target.value)}
-                          className="bg-transparent text-sm focus:outline-none text-slate-700 font-semibold cursor-pointer outline-none"
+                   <div className="flex items-center gap-2">
+                       <button
+                          type="button"
+                          onClick={() => handleDownloadVehicleXlsx(historyModal.truckNo)}
+                          disabled={downloadingXlsx}
+                          className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition cursor-pointer"
                        >
-                          <option value="All Time">All Time</option>
-                          <option value="This Week">This Week</option>
-                          <option value="This Month">This Month</option>
-                          <option value="This Year">This Year</option>
-                       </select>
+                          {downloadingXlsx ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />}
+                          {downloadingXlsx ? 'Exporting...' : 'Download Excel (.xlsx)'}
+                       </button>
+                       <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
+                           <Filter className="h-4 w-4 text-gray-500" />
+                           <select 
+                              value={historyDateFilter} 
+                              onChange={(e) => setHistoryDateFilter(e.target.value)}
+                              className="bg-transparent text-sm focus:outline-none text-slate-700 font-semibold cursor-pointer outline-none"
+                           >
+                              <option value="All Time">All Time</option>
+                              <option value="This Week">This Week</option>
+                              <option value="This Month">This Month</option>
+                              <option value="This Year">This Year</option>
+                           </select>
+                       </div>
                    </div>
                </div>
 

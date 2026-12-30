@@ -211,6 +211,61 @@ function parseJsonArraySafe(val) {
   return [];
 }
 
+const DRIVER_ADV_TEXT_REGEX = /\bADV(?:\.|ANCE\b|\b)/i;
+
+function colLetter(idx0) {
+  let n = idx0;
+  let letters = '';
+  while (n >= 0) {
+    letters = String.fromCharCode((n % 26) + 65) + letters;
+    n = Math.floor(n / 26) - 1;
+  }
+  return letters;
+}
+
+function roundNearest500(val) {
+  const num = parseFloat(val) || 0;
+  if (num <= 0) return 0;
+  return Math.floor((num / 500) + 0.5) * 500;
+}
+
+function computeDriverAdvPaidFromHisaab(entries) {
+  const arr = parseJsonArraySafe(entries);
+  let total = 0;
+  for (const entry of arr) {
+    if (!entry || typeof entry !== 'object') continue;
+    const cat = String(entry.category || '').trim().toLowerCase();
+    if (cat === 'driver advance' || cat === 'advance' || cat === 'driver_advance') {
+      total += parseFloat(entry.amount) || 0;
+    } else if (cat === 'miscellaneous') {
+      const text = `${entry.reason || ''} ${entry.place || ''}`.trim();
+      if (DRIVER_ADV_TEXT_REGEX.test(text)) {
+        total += parseFloat(entry.amount) || 0;
+      }
+    }
+  }
+  return parseFloat(total.toFixed(2));
+}
+
+/**
+ * Appends a TOTAL summary row using =SUM(col2:col{lastDataRow}) across numeric columns
+ * while preserving the exact column keys and order of the sheet.
+ */
+function buildTotalRow(templateRow, labelKey, sumColLettersByKey, lastDataRow) {
+  const totalRow = {};
+  Object.keys(templateRow).forEach((key) => {
+    if (key === labelKey) {
+      totalRow[key] = 'TOTAL';
+    } else if (sumColLettersByKey[key]) {
+      const col = sumColLettersByKey[key];
+      totalRow[key] = `=SUM(${col}2:${col}${lastDataRow})`;
+    } else {
+      totalRow[key] = '';
+    }
+  });
+  return totalRow;
+}
+
 function parseEntryTimestamp(dateTimeStr, fallbackDateStr) {
   const raw = String(dateTimeStr || fallbackDateStr || '').trim();
   if (!raw) return 0;
@@ -1085,13 +1140,17 @@ function Dashboard() {
   });
 
   // Date Filtering States
-  const [exportType, setExportType] = useState('detailed'); // 'detailed' = Orange, 'finance_ledger' = Blue
+  const [exportType, setExportType] = useState('detailed'); // 'detailed' = Orange, 'finance_ledger' = Blue, 'vehicle_xlsx' = Per-Vehicle XLSX
   const [customStatus, setCustomStatus] = useState('All');
   const [dateFilterMode, setDateFilterMode] = useState('range');
   const [filterStartDate, setFilterStartDate] = useState(monthStartISO);
   const [filterEndDate, setFilterEndDate] = useState(todayISO);
   const [filterSingleDate, setFilterSingleDate] = useState(todayISO);
   const [filterMonth, setFilterMonth] = useState(todayISO.slice(0, 7));
+  const [xlsxVehicleNo, setXlsxVehicleNo] = useState('ALL');
+  const [xlsxUseLast4, setXlsxUseLast4] = useState(true);
+  const [xlsxIncludeExtraCols, setXlsxIncludeExtraCols] = useState(false);
+  const [xlsxAllDates, setXlsxAllDates] = useState(true);
 
   useEffect(() => { 
     fetchDashboardData(); 
@@ -1169,9 +1228,65 @@ function Dashboard() {
   const generateReport = async () => {
     setLoading(true);
     setExportProgress(15);
-    setExportStatusText("Fetching trip records from database...");
+    setExportStatusText(
+      exportType === 'vehicle_xlsx'
+        ? "Fetching vehicle freight records & building Excel workbook..."
+        : "Fetching trip records from database..."
+    );
 
     try {
+      if (exportType === 'vehicle_xlsx') {
+        const params = {
+          status: customStatus.toLowerCase(),
+          include_extra_cols: xlsxIncludeExtraCols,
+          use_last4_vehicle: xlsxUseLast4
+        };
+        if (xlsxVehicleNo && xlsxVehicleNo !== 'ALL') {
+          params.vehicle_no = xlsxVehicleNo;
+        }
+        if (!xlsxAllDates) {
+          if (filterStartDate) params.start_date = filterStartDate;
+          if (filterEndDate) params.end_date = filterEndDate;
+        }
+
+        setExportProgress(55);
+        const res = await axios.get(`${API_BASE}/export/vehicle-ledger-xlsx`, {
+          params,
+          responseType: 'blob'
+        });
+
+        setExportProgress(90);
+        setExportStatusText("Downloading .xlsx workbook...");
+
+        const cd = res.headers?.['content-disposition'] || '';
+        const fnameMatch = cd.match(/filename="?([^"]+)"?/i);
+        const vehTag = xlsxVehicleNo === 'ALL' ? 'ALL_VEHICLES' : normalizeTruckPlate(xlsxVehicleNo);
+        const dateTag = !xlsxAllDates && (filterStartDate || filterEndDate)
+          ? `${filterStartDate || 'ALL'}_to_${filterEndDate || 'ALL'}`
+          : todayISO;
+        const downloadName = fnameMatch?.[1] || `Vehicle_Freight_Ledger_${vehTag}_${dateTag}.xlsx`;
+
+        const blob = new Blob([res.data], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = downloadName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+
+        setExportProgress(100);
+        setTimeout(() => {
+          setShowExportModal(false);
+          setExportProgress(0);
+          setExportStatusText('');
+        }, 700);
+        return;
+      }
+
       const [activeRes, historyRes, assetsRes] = await Promise.all([
         axios.get(`${API_BASE}/trips/active`),
         axios.get(`${API_BASE}/trips/history`),
@@ -1314,26 +1429,36 @@ function Dashboard() {
       else if (exportType === 'finance_ledger') {
         filename = `Finance_Ledger_BLUE_${dateSuffix}.csv`;
         csvData = targetTrips.map((trip, idx) => {
+          const rowNum = idx + 2;
           const tData = findTaabiMatch(taabiData, trip.vehicle_number);
           const fData = findTaabiMatch(taabiFuelV3, trip.vehicle_number);
           const km = parseFloat(trip.total_km) || 0;
           const mileage = parseFloat(trip.mileage) || 5.5;
           const dieselNeeded = km > 0 ? parseFloat((km / mileage).toFixed(2)) : 0;
           const fuelLevel = typeof tData === 'object' ? tData.fuel : tData;
-          const dLeft = trip.actual_delivery_date ? 'Complete' : (fuelLevel || '');
-          const driverAdv = Math.round(km * 3.5);
+          const parsedFuelLevel = parseFloat(fuelLevel);
+          const remainingTank = !isNaN(parsedFuelLevel) && parsedFuelLevel >= 0 ? parsedFuelLevel : 0;
 
-          const advDetailsArr = parseJsonArraySafe(trip.advance_details);
-          const roadCashGiven = advDetailsArr.reduce((sum, a) => sum + parseFloat(a.amount || 0), 0);
-          const rawAdvPaid = roadCashGiven > 0 ? roadCashGiven : parseFloat(trip.adv_amt || 0);
-          const advPaid = rawAdvPaid > 0 ? parseFloat(rawAdvPaid.toFixed(2)) : (trip.driver_paid ? driverAdv : 0);
-          const advPending = Math.max(0, parseFloat((driverAdv - advPaid).toFixed(2)));
+          const autoRoundOff = roundNearest500(km * 3.5);
+          const hasBackendAdvPaid =
+            trip.driver_adv_paid !== undefined &&
+            trip.driver_adv_paid !== null &&
+            trip.driver_adv_paid !== '';
+          const parsedHisaabAdv = computeDriverAdvPaidFromHisaab(trip.driver_hisaab_entries);
+          let advPaidVal = 0;
+          if (hasBackendAdvPaid) {
+            advPaidVal = parseFloat(trip.driver_adv_paid) || 0;
+          } else if (parsedHisaabAdv > 0) {
+            advPaidVal = parsedHisaabAdv;
+          } else if (trip.driver_paid) {
+            advPaidVal = autoRoundOff;
+          }
 
           const apiLocation = isReadableLocation(tData.location) ? tData.location : (trip.source_city || '-');
           const finalLocation = isReadableLocation(trip.tracking_location) ? trip.tracking_location : apiLocation;
           const finalStatus = trip.tracking_status || 'RUNNING';
 
-          return {
+          const rowObj = {
             'SR': idx + 1,
             'VEH': trip.vehicle_number || '-',
             'LOADING DATE': trip.trip_start_date ? String(trip.trip_start_date).slice(0, 10) : '-',
@@ -1346,49 +1471,89 @@ function Dashboard() {
             'YSD KMS': (fData.yesterday_distance && Number(fData.yesterday_distance) > 0)
               ? fData.yesterday_distance
               : (trip.yesterday_km || ''),
-            'REASON': trip.tracking_reason || '',
-            'L/R & PAPER CHECK': trip.lr_no || '-',
-            'adv': driverAdv,
-            'ADV ROUND OFF': driverAdv,
-            'Adv paid': advPaid,
-            'Adv pending': advPending,
+            'adv': '',
+            'ADV ROUND OFF': '',
+            'Adv paid': advPaidVal,
+            'Adv pending': '',
             'HSD': fData.fuelConsumed || dieselNeeded,
-            'ALLOUN D HSD': dieselNeeded,
-            'HSD IN TANK': dLeft,
+            'ALLOUN D HSD': '',
+            'HSD IN TANK': '',
             'HSD Issued': fData.refuelVolume || '',
             'HSD pending': fData.pilfregeVolume > 0 ? `THEFT: ${fData.pilfregeVolume}` : '',
             'ICICI': '',
             'idfc': '',
             'AXIS': ''
           };
+
+          const cols = Object.keys(rowObj);
+          const colOf = (name) => {
+            const idx0 = cols.indexOf(name);
+            return idx0 >= 0 ? colLetter(idx0) : '';
+          };
+          const kmCol = colOf('TOTAL KMS');
+          const advCol = colOf('adv');
+          const roundOffCol = colOf('ADV ROUND OFF');
+          const advPaidCol = colOf('Adv paid');
+
+          rowObj['adv'] = '=IF(' + kmCol + rowNum + '="","",' + kmCol + rowNum + '*3.5)';
+          rowObj['ADV ROUND OFF'] = '=IF(' + kmCol + rowNum + '="","",ROUND(' + advCol + rowNum + '/500,0)*500)';
+          rowObj['Adv paid'] = advPaidVal;
+          rowObj['Adv pending'] = '=IF(' + kmCol + rowNum + '="","",' + roundOffCol + rowNum + '-' + advPaidCol + rowNum + ')';
+          rowObj['ALLOUN D HSD'] = '=IF(' + kmCol + rowNum + '="","",ROUND(' + kmCol + rowNum + '/5.5,2))';
+          rowObj['HSD IN TANK'] = trip.actual_delivery_date
+            ? 'Complete'
+            : '=IF(' + kmCol + rowNum + '="","",IF(' + kmCol + rowNum + '=0,0,ROUND((' + kmCol + rowNum + '/5.5)+50-' + remainingTank + ',2)))';
+
+          return rowObj;
         });
+        if (csvData.length > 0) {
+          const firstCols = Object.keys(csvData[0]);
+          const firstColOf = (name) => {
+            const idx0 = firstCols.indexOf(name);
+            return idx0 >= 0 ? colLetter(idx0) : '';
+          };
+          const lastDataRow = csvData.length + 1;
+          const totalRowNum = csvData.length + 2;
+          const sumCols = {};
+          ['TOTAL KMS', 'adv', 'ADV ROUND OFF', 'Adv paid', 'ALLOUN D HSD'].forEach((colName) => {
+            const letter = firstColOf(colName);
+            if (letter) sumCols[colName] = letter;
+          });
+          const totalRow = buildTotalRow(csvData[0], 'VEH', sumCols, lastDataRow);
+          const roundOffCol = firstColOf('ADV ROUND OFF');
+          const advPaidCol = firstColOf('Adv paid');
+          if (roundOffCol && advPaidCol && Object.prototype.hasOwnProperty.call(totalRow, 'Adv pending')) {
+            totalRow['Adv pending'] = `=${roundOffCol}${totalRowNum}-${advPaidCol}${totalRowNum}`;
+          }
+          csvData.push(totalRow);
+        }
       }
 
       else if (exportType === 'detailed') {
         filename = `Detailed_Ledger_ORANGE_${dateSuffix}.csv`;
-        csvData = targetTrips.map(trip => {
+        csvData = targetTrips.map((trip, idx) => {
+          const rowNum = idx + 2;
           const freight = parseFloat(trip.freight_amount) || 0;
           const loading = parseFloat(trip.loading_charge) || 0;
           const holding = parseFloat(trip.holding_charge) || 0;
           const gst = parseFloat(trip.gst) || 0;
-          const totalFreight = freight + loading + holding + gst;
           const totalAdvances = parseFloat(trip.adv_amt || 0);
           const tds = parseFloat(trip.tds) || 0;
           const extraDeduction = parseFloat(trip.extra_deduction) || 0;
 
-          const calculatedBalance = Math.max(0, totalFreight - (totalAdvances + tds + extraDeduction));
-          const balance = trip.amount_cleared ? 0.0 : (trip.balance_payment !== undefined && trip.balance_payment !== null && trip.balance_payment !== '' ? parseFloat(trip.balance_payment) : calculatedBalance);
-
           let advDate = '-';
-          let advString = '0';
+          let advCell = 0;
           try {
             const advList = typeof trip.advance_details === 'string' ? JSON.parse(trip.advance_details || '[]') : (trip.advance_details || []);
             const validAdvs = advList.filter(a => parseFloat(a.amount || 0) > 0);
-            if (validAdvs.length > 0) {
-              advString = validAdvs.map(a => parseFloat(a.amount)).join(' + ');
+            if (validAdvs.length > 1) {
+              advCell = `=${validAdvs.map(a => parseFloat(a.amount)).join('+')}`;
+              advDate = validAdvs.map(a => formatDateShort(a.date)).filter(Boolean).join(', ');
+            } else if (validAdvs.length === 1) {
+              advCell = parseFloat(validAdvs[0].amount);
               advDate = validAdvs.map(a => formatDateShort(a.date)).filter(Boolean).join(', ');
             } else if (totalAdvances > 0) {
-              advString = String(totalAdvances);
+              advCell = totalAdvances;
             }
           } catch (e) {}
 
@@ -1408,18 +1573,38 @@ function Dashboard() {
             'UNLOADING': loading,
             'HOLDING': holding,
             'GST': gst,
-            'TOTAL FREIGHT': totalFreight,
-            'ADVANCE': advString,
+            'TOTAL FREIGHT': `=N(G${rowNum})+N(H${rowNum})+N(I${rowNum})+N(J${rowNum})`,
+            'ADVANCE': advCell,
             'ADVANCE DATE': advDate,
             'TDS': tds,
             '200 ': extraDeduction,
-            'BALANCE': balance,
+            'BALANCE': trip.amount_cleared ? 0 : `=MAX(0,N(K${rowNum})-N(L${rowNum})-N(N${rowNum})-N(O${rowNum}))`,
             'POD RECEIVED DATE': trip.pod_received_client_date ? formatDate(trip.pod_received_client_date) : '-',
             'GTA': trip.gta_name || '-',
             'L R NO.': trip.lr_no || '-',
             'EWAY BILL & DATE': ewayStr
           };
         });
+        if (csvData.length > 0) {
+          csvData.push(
+            buildTotalRow(
+              csvData[0],
+              'PARTY',
+              {
+                'FREIGHT': 'G',
+                'UNLOADING': 'H',
+                'HOLDING': 'I',
+                'GST': 'J',
+                'TOTAL FREIGHT': 'K',
+                'ADVANCE': 'L',
+                'TDS': 'N',
+                '200 ': 'O',
+                'BALANCE': 'P'
+              },
+              csvData.length + 1
+            )
+          );
+        }
       }
 
       else if (exportType === 'today') {
@@ -1434,10 +1619,13 @@ function Dashboard() {
           'FROM': trip.source_city || '-',
           'TO': trip.destination_city || '-',
           'PARTY': trip.party_name || '-',
-          'FREIGHT': trip.freight_amount || 0,
+          'FREIGHT': parseFloat(trip.freight_amount) || 0,
           'STATUS': trip.actual_delivery_date ? 'Completed' : (trip.tracking_status || 'Ongoing'),
           'LOCATION': trip.tracking_location || trip.source_city || '-'
         }));
+        if (csvData.length > 0) {
+          csvData.push(buildTotalRow(csvData[0], 'PARTY', { 'FREIGHT': 'J' }, csvData.length + 1));
+        }
       }
 
       else if (exportType === 'party') {
@@ -1453,15 +1641,34 @@ function Dashboard() {
           else partyMap[pName].active += 1;
         });
 
-        csvData = Object.keys(partyMap).map(key => ({
-          'Client / Party Name': key,
-          'Total Trips Managed': partyMap[key].total,
-          'Currently Active Routes': partyMap[key].active,
-          'Completed Routes': partyMap[key].completed,
-          'Total Business (Rs)': partyMap[key].totalFreight.toFixed(2),
-          'Total Outstanding Due (Rs)': partyMap[key].pendingRs.toFixed(2),
-          'Status': partyMap[key].pendingRs <= 0 ? 'All Clear (0 Balance)' : 'Payment Pending'
-        }));
+        csvData = Object.keys(partyMap).map((key, idx) => {
+          const rowNum = idx + 2;
+          return {
+            'Client / Party Name': key,
+            'Total Trips Managed': partyMap[key].total,
+            'Currently Active Routes': partyMap[key].active,
+            'Completed Routes': partyMap[key].completed,
+            'Total Business (Rs)': Number(partyMap[key].totalFreight.toFixed(2)),
+            'Total Outstanding Due (Rs)': Number(partyMap[key].pendingRs.toFixed(2)),
+            'Status': `=IF(F${rowNum}<=0,"All Clear (0 Balance)","Payment Pending")`
+          };
+        });
+        if (csvData.length > 0) {
+          csvData.push(
+            buildTotalRow(
+              csvData[0],
+              'Client / Party Name',
+              {
+                'Total Trips Managed': 'B',
+                'Currently Active Routes': 'C',
+                'Completed Routes': 'D',
+                'Total Business (Rs)': 'E',
+                'Total Outstanding Due (Rs)': 'F'
+              },
+              csvData.length + 1
+            )
+          );
+        }
       }
 
       else if (exportType === 'driver') {
@@ -1478,14 +1685,32 @@ function Dashboard() {
           if (!trip.driver_paid) driverMap[dName].pending += parseFloat(trip.driver_remaining) || (km * 1.0);
         });
 
-        csvData = Object.keys(driverMap).map(key => ({
-          'Driver Name': key,
-          'Total Trips': driverMap[key].trips,
-          'Total KM Driven': driverMap[key].totalKm,
-          'Total Pay Calculated (Rs)': driverMap[key].totalPay.toFixed(2),
-          'Pending Settlement (Rs)': driverMap[key].pending.toFixed(2),
-          'Status': driverMap[key].pending <= 0 ? 'Settled' : 'Unpaid Dues'
-        }));
+        csvData = Object.keys(driverMap).map((key, idx) => {
+          const rowNum = idx + 2;
+          return {
+            'Driver Name': key,
+            'Total Trips': driverMap[key].trips,
+            'Total KM Driven': driverMap[key].totalKm,
+            'Total Pay Calculated (Rs)': Number(driverMap[key].totalPay.toFixed(2)),
+            'Pending Settlement (Rs)': Number(driverMap[key].pending.toFixed(2)),
+            'Status': `=IF(E${rowNum}<=0,"Settled","Unpaid Dues")`
+          };
+        });
+        if (csvData.length > 0) {
+          csvData.push(
+            buildTotalRow(
+              csvData[0],
+              'Driver Name',
+              {
+                'Total Trips': 'B',
+                'Total KM Driven': 'C',
+                'Total Pay Calculated (Rs)': 'D',
+                'Pending Settlement (Rs)': 'E'
+              },
+              csvData.length + 1
+            )
+          );
+        }
       }
 
       if (csvData.length === 0) {
@@ -1501,7 +1726,7 @@ function Dashboard() {
 
       const headers = Object.keys(csvData[0]).join(',');
       const rows = csvData.map(r => Object.values(r).map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-      const blob = new Blob([`${headers}\n${rows}`], { type: 'text/csv;charset=utf-8;' });
+      const blob = new Blob([`\uFEFF${headers}\n${rows}`], { type: 'text/csv;charset=utf-8;' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
       link.download = filename;
@@ -1515,7 +1740,19 @@ function Dashboard() {
       }, 700);
 
     } catch (err) {
-      alert("Export failed: " + err.message);
+      let errMsg = err.message;
+      if (err.response?.data instanceof Blob) {
+        try {
+          const errText = await err.response.data.text();
+          const parsedErr = JSON.parse(errText);
+          if (parsedErr?.detail) errMsg = parsedErr.detail;
+        } catch (parseErr) {
+          console.error('Failed to parse error blob:', parseErr);
+        }
+      } else if (err.response?.data?.detail) {
+        errMsg = err.response.data.detail;
+      }
+      alert("Export failed: " + errMsg);
       setExportProgress(0);
       setExportStatusText('');
     } finally {
@@ -1524,6 +1761,17 @@ function Dashboard() {
   };
 
   const getPreviewData = () => {
+    if (exportType === 'vehicle_xlsx') {
+      const baseHeaders = ['DATE', 'FROM', 'TO', 'VEHICLE NO', 'PARTY', 'OWNER NAME', 'FREIGHT', 'UNLOADING', 'HOLDING', 'GST', 'TOTAL FREIGHT', 'ADVANCE', 'ADVANCE DATE', 'TDS', '200', 'BALANCE'];
+      const baseRow = ['02/04/2026', 'VADODARA', 'DELHI', xlsxUseLast4 ? '1438' : 'RJ14GN1438', 'JAI LAXMI GOODS CONTAINER SERVICE VADODARA', 'JTA', '56,000', '', '', '', '56,000.00', '53,900', '03/04/2026+22/06/2026', '', '2,100', '-'];
+      if (xlsxIncludeExtraCols) {
+        return {
+          headers: [...baseHeaders, 'POD RECEIVED DATE', 'GTA', 'L R NO.', 'EWAY BILL & DATE'],
+          rows: [[...baseRow, '-', '-', '-', '-']]
+        };
+      }
+      return { headers: baseHeaders, rows: [baseRow] };
+    }
     if (exportType === 'morning_sheet') {
       return {
         headers: ['V NO', 'TAG', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'M LOCATION', 'STATUS', 'YSD KMS', 'REASON'],
@@ -1532,8 +1780,8 @@ function Dashboard() {
     }
     if (exportType === 'finance_ledger') {
       return {
-        headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'REASON', 'L/R & PAPER CHECK', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS'],
-        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1050', 'Hingna, Nagpur, Maharashtra', 'RUNNING', '', '', '-', '3675', '3675', '3675', '0', '190.91', '190.91', '58.4', '', '', '', '', '']]
+        headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS'],
+        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1250', 'Hingna, Nagpur, Maharashtra', 'RUNNING', '', '4375', '4500', '0', '4500', '227.27', '227.27', '218.87', '', '', '', '', '']]
       };
     }
     return {
@@ -1656,7 +1904,7 @@ function Dashboard() {
       <MultiOptionReconcileModal isOpen={showReconcileModal} onClose={() => setShowReconcileModal(false)} onSyncComplete={fetchDashboardData} />
       <TravelSheetModal isOpen={showTravelSheetModal} onClose={() => setShowTravelSheetModal(false)} trips={allTripsList} />
 
-      {/* EXPORT REPORT MODAL WITH 20-COL ORANGE AND 24-COL BLUE LAYOUTS */}
+      {/* EXPORT REPORT MODAL WITH 20-COL ORANGE AND 22-COL BLUE LAYOUTS */}
       {showExportModal && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl overflow-hidden flex flex-col md:flex-row h-[88vh] md:h-[620px]">
@@ -1671,6 +1919,17 @@ function Dashboard() {
                 <div>
                   <div className={`font-bold text-sm ${exportType === 'morning_sheet' ? 'text-rose-900' : 'text-gray-700'}`}>Morning Location Sheet (All Fleet)</div>
                   <div className="text-[11px] text-gray-500 mt-0.5">Daily 10-column sheet for ALL vehicles (V NO, TAG, LOADING DATE, PARTY, FROM, TO, M LOCATION, STATUS, YSD KMS, REASON)</div>
+                </div>
+              </div>
+
+              <div 
+                onClick={() => setExportType('vehicle_xlsx')} 
+                className={`p-3.5 rounded-xl border-2 cursor-pointer transition flex items-start gap-3 ${exportType === 'vehicle_xlsx' ? 'border-orange-500 bg-orange-50/60 shadow-sm' : 'border-gray-200 hover:bg-gray-100'}`}
+              >
+                <FileSpreadsheet className={`h-5 w-5 mt-0.5 ${exportType === 'vehicle_xlsx' ? 'text-orange-600' : 'text-gray-400'}`}/>
+                <div>
+                  <div className={`font-bold text-sm ${exportType === 'vehicle_xlsx' ? 'text-orange-900' : 'text-gray-700'}`}>Vehicle-Wise Freight Ledger (.xlsx)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">16-col styled Excel workbook with live formulas, SUMMARY tab &amp; per-vehicle tabs</div>
                 </div>
               </div>
 
@@ -1692,7 +1951,7 @@ function Dashboard() {
                 <Navigation className={`h-5 w-5 mt-0.5 ${exportType === 'finance_ledger' ? 'text-blue-600' : 'text-gray-400'}`}/>
                 <div>
                   <div className={`font-bold text-sm ${exportType === 'finance_ledger' ? 'text-blue-900' : 'text-gray-700'}`}>Finance Ledger (Blue Sheet)</div>
-                  <div className="text-[11px] text-gray-500 mt-0.5">Exact 24-column fleet sheet (M Location, HSD, Wage Adv, FASTag, HSD in Tank)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">Exact 22-column fleet sheet (M Location, HSD, Wage Adv, FASTag, HSD in Tank)</div>
                 </div>
               </div>
 
@@ -1886,6 +2145,101 @@ function Dashboard() {
                       </div>
                     </div>
                   );
+                })() : exportType === 'vehicle_xlsx' ? (() => {
+                  const vehicleMap = {};
+                  [...allAssets, ...allTripsList].forEach((item) => {
+                    const raw = String(item?.vehicle_number || '').trim().toUpperCase();
+                    const norm = normalizeTruckPlate(raw);
+                    if (norm && (!vehicleMap[norm] || raw.length > vehicleMap[norm].length)) {
+                      vehicleMap[norm] = raw;
+                    }
+                  });
+                  const sortedVehicles = Object.values(vehicleMap).sort((a, b) =>
+                    getLast4Plate(a).localeCompare(getLast4Plate(b))
+                  );
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-xs font-bold text-gray-700 block mb-1">Vehicle Selection</label>
+                          <select
+                            value={xlsxVehicleNo}
+                            onChange={(e) => setXlsxVehicleNo(e.target.value)}
+                            className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white"
+                          >
+                            <option value="ALL">All Vehicles (Multi-Tab Excel)</option>
+                            {sortedVehicles.map((vn) => (
+                              <option key={vn} value={vn}>
+                                {getLast4Plate(vn)} — {vn}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-xs font-bold text-gray-700 block mb-1">Status Filter</label>
+                          <select
+                            value={customStatus}
+                            onChange={(e) => setCustomStatus(e.target.value)}
+                            className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white"
+                          >
+                            <option value="All">All Historical Trips</option>
+                            <option value="Active">Only Active / In-Transit Trips</option>
+                            <option value="Completed">Only Completed / Delivered Trips</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="bg-orange-50/50 border border-orange-200 p-3.5 rounded-xl space-y-2">
+                        <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={xlsxUseLast4}
+                            onChange={(e) => setXlsxUseLast4(e.target.checked)}
+                            className="h-4 w-4 rounded border-gray-300 text-orange-600 cursor-pointer"
+                          />
+                          Show Last 4 Digits of Vehicle No (e.g., 1438)
+                        </label>
+                        <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={xlsxIncludeExtraCols}
+                            onChange={(e) => setXlsxIncludeExtraCols(e.target.checked)}
+                            className="h-4 w-4 rounded border-gray-300 text-orange-600 cursor-pointer"
+                          />
+                          Include POD / GTA / LR / E-Way Columns
+                        </label>
+                      </div>
+
+                      <div className="bg-slate-50 border p-4 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-bold text-slate-800 uppercase block">Date Scope</label>
+                          <label className="flex items-center gap-2 text-xs font-bold text-emerald-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={xlsxAllDates}
+                              onChange={(e) => setXlsxAllDates(e.target.checked)}
+                              className="h-4 w-4 rounded border-gray-300 text-emerald-600 cursor-pointer"
+                            />
+                            All Dates (Full History)
+                          </label>
+                        </div>
+                        {!xlsxAllDates && (
+                          <div className="grid grid-cols-2 gap-3">
+                            <div>
+                              <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">From Date</span>
+                              <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">To Date</span>
+                              <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none" />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
                 })() : (
                   <>
                     <div>
@@ -1953,7 +2307,9 @@ function Dashboard() {
                   {exportProgress > 0 ? <Loader2 className="h-4 w-4 animate-spin"/> : <Download className="h-4 w-4"/>} 
                   {exportProgress > 0
                     ? "Exporting..."
-                    : `Download ${exportType === 'morning_sheet' ? 'Morning Location Sheet' : exportType === 'detailed' ? 'Orange Sheet' : exportType === 'finance_ledger' ? 'Blue Sheet' : 'Report'} CSV`}
+                    : exportType === 'vehicle_xlsx'
+                      ? "Download Vehicle Ledger (.xlsx)"
+                      : `Download ${exportType === 'morning_sheet' ? 'Morning Location Sheet' : exportType === 'detailed' ? 'Orange Sheet' : exportType === 'finance_ledger' ? 'Blue Sheet' : 'Report'} CSV`}
                 </button>
               </div>
             </div>

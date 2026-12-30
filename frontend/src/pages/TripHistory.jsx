@@ -71,6 +71,7 @@ function TripHistory() {
   
   const [statusModal, setStatusModal] = useState({ 
     isOpen: false, trip: null, originalTrip: null, trip_unloaded: false, 
+    reported_date: '', unloading_date: '',
     cleared_amount: '', cleared_date: new Date().toISOString().split('T')[0],
     pod_status: 'Pending', pod_arrived_office_date: '', pod_forwarded_client_date: '', pod_received_client_date: ''
   });
@@ -268,6 +269,7 @@ function TripHistory() {
       const res = await axios.post(`${API_BASE}/trips/${receiptModal.trip.trip_id}/driver-hisaab`, payload);
       setHisaabEntries(res.data.entries || []);
       setHAmount(''); setHLiters(''); setHPlace(''); setHReason('');
+      fetchHistory();
     } catch (err) { alert("Failed to save driver hisaab entry."); }
   };
 
@@ -276,6 +278,7 @@ function TripHistory() {
     try {
       const res = await axios.delete(`${API_BASE}/trips/${receiptModal.trip.trip_id}/driver-hisaab/${index}`);
       setHisaabEntries(res.data.entries || []);
+      fetchHistory();
     } catch (err) { alert("Failed to delete entry."); }
   };
 
@@ -283,6 +286,8 @@ function TripHistory() {
     setStatusModal({
       isOpen: true, trip: trip, originalTrip: trip,
       trip_unloaded: trip.trip_unloaded || false,
+      reported_date: trip.reported_date ? String(trip.reported_date).slice(0, 10) : '',
+      unloading_date: (trip.unloading_date || trip.finance_unloading_date) ? String(trip.unloading_date || trip.finance_unloading_date).slice(0, 10) : '',
       cleared_amount: '', cleared_date: new Date().toISOString().split('T')[0], 
       pod_status: trip.pod_status || 'Pending',
       pod_arrived_office_date: trip.pod_arrived_office_date || '',
@@ -294,7 +299,9 @@ function TripHistory() {
   const handleUpdateStatus = async () => {
     try {
       await axios.put(`${API_BASE}/finances/${statusModal.trip.trip_id}/checklist`, {
-        trip_unloaded: statusModal.trip_unloaded, amount_cleared: false, 
+        trip_unloaded: statusModal.trip_unloaded, amount_cleared: false,
+        reported_date: statusModal.reported_date || null,
+        unloading_date: statusModal.unloading_date || null,
         cleared_amount: parseFloat(statusModal.cleared_amount) || 0,
         cleared_date: statusModal.cleared_date || null, pod_status: statusModal.pod_status,
         pod_arrived_office_date: statusModal.pod_arrived_office_date || null,
@@ -302,7 +309,7 @@ function TripHistory() {
         pod_received_client_date: statusModal.pod_received_client_date || null
       });
       alert("Status Updated Successfully!");
-      setStatusModal({ isOpen: false, trip: null, originalTrip: null, trip_unloaded: false, cleared_amount: '', cleared_date: '', pod_status: 'Pending', pod_arrived_office_date: '', pod_forwarded_client_date: '', pod_received_client_date: '' });
+      setStatusModal({ isOpen: false, trip: null, originalTrip: null, trip_unloaded: false, reported_date: '', unloading_date: '', cleared_amount: '', cleared_date: '', pod_status: 'Pending', pod_arrived_office_date: '', pod_forwarded_client_date: '', pod_received_client_date: '' });
       fetchHistory();
     } catch (err) { alert("Failed to update status."); }
   };
@@ -463,7 +470,7 @@ function TripHistory() {
                            {trip.is_locked ? (
                                <button disabled className="text-gray-300 cursor-not-allowed" title="Trip is Permanently Locked"><Lock className="h-3.5 w-3.5" /></button>
                            ) : (
-                               <button onClick={() => setEditLogisticsModal({isOpen: true, tripData: trip})} className="text-amber-500 hover:text-amber-700 transition" title="One-Time Final Edit"><FileSignature className="h-3.5 w-3.5" /></button>
+                               <button onClick={() => setEditLogisticsModal({isOpen: true, tripData: { ...trip, unloading_date: trip.unloading_date || trip.finance_unloading_date || '' }})} className="text-amber-500 hover:text-amber-700 transition" title="One-Time Final Edit"><FileSignature className="h-3.5 w-3.5" /></button>
                            )}
                         </div>
                         <div className="text-xs text-gray-400 mt-0.5">LR: {trip.lr_no || 'N/A'}</div>
@@ -474,7 +481,12 @@ function TripHistory() {
                       </td>
                       <td className="p-4">
                         <div className="font-medium text-gray-700">{trip.source_city} → {trip.destination_city}</div>
-                        <div className="text-xs text-emerald-600 font-bold mt-0.5">Delivered: {formatDate(trip.actual_delivery_date)}</div>
+                        <div className={`text-xs mt-0.5 ${trip.reported_date ? 'text-amber-700 font-bold' : 'text-gray-400 font-medium'}`}>
+                          Reported: {trip.reported_date ? formatDate(trip.reported_date) : '-'}
+                        </div>
+                        <div className={`text-xs mt-0.5 ${(trip.unloading_date || trip.finance_unloading_date) ? 'text-emerald-600 font-bold' : 'text-gray-400 font-medium'}`}>
+                          Unloading: {(trip.unloading_date || trip.finance_unloading_date) ? formatDate(trip.unloading_date || trip.finance_unloading_date) : '-'}
+                        </div>
                       </td>
                       <td className="p-4">
                         {isLatestForIdleTruck ? (
@@ -756,6 +768,7 @@ function TripHistory() {
                               <select value={hCategory} onChange={(e) => setHCategory(e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-sm font-bold">
                                   <option value="Diesel">Diesel</option>
                                   <option value="Fastag">Fastag</option>
+                                  <option value="Driver Advance">Driver Advance</option>
                                   <option value="Miscellaneous">Miscellaneous</option>
                               </select>
                           </div>
@@ -841,7 +854,7 @@ function TripHistory() {
       {/* UPDATE STATUS MODAL */}
       {statusModal.isOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col p-6 space-y-5 animate-in fade-in zoom-in-95">
+          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto flex flex-col p-6 space-y-5 animate-in fade-in zoom-in-95">
              <div className="flex justify-between items-center border-b pb-4">
                 <h3 className="font-bold text-lg text-slate-800 flex items-center gap-2">
                   <AlertCircle className="h-5 w-5 text-blue-600"/> Update Status
@@ -850,6 +863,16 @@ function TripHistory() {
              </div>
              <p className="text-sm text-gray-600">Update checklist for <strong>{statusModal.trip?.tracking_number}</strong>:</p>
              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                   <div>
+                      <label className="block text-xs font-bold text-amber-800 mb-1">Reported / Waiting Date</label>
+                      <input type="date" className="w-full border border-amber-300 p-2 rounded-lg text-sm bg-amber-50/50 focus:ring-2 focus:ring-amber-400 outline-none" value={statusModal.reported_date || ''} onChange={e => setStatusModal({...statusModal, reported_date: e.target.value})} />
+                   </div>
+                   <div>
+                      <label className="block text-xs font-bold text-emerald-800 mb-1">Actual Unloading Date</label>
+                      <input type="date" className="w-full border border-emerald-300 p-2 rounded-lg text-sm bg-emerald-50/50 focus:ring-2 focus:ring-emerald-400 outline-none" value={statusModal.unloading_date || ''} onChange={e => setStatusModal({...statusModal, unloading_date: e.target.value})} />
+                   </div>
+                </div>
                 <label className="flex items-center gap-3 p-3 rounded-xl border border-gray-200 bg-gray-50 cursor-pointer hover:border-blue-300 transition">
                    <input type="checkbox" className="h-5 w-5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer" checked={statusModal.trip_unloaded} onChange={e => setStatusModal({...statusModal, trip_unloaded: e.target.checked})} />
                    <span className="font-bold text-slate-800 text-sm">Trip Unloaded</span>
@@ -923,7 +946,9 @@ function TripHistory() {
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Launch Date</label><input type="date" className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.trip_start_date || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, trip_start_date: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Source City</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.source_city} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, source_city: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Destination City</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.destination_city} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, destination_city: e.target.value}})} /></div>
-                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Party Name</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.party_name || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, trip_start_date: e.target.value}})} /></div>
+                <div className="space-y-1"><label className="text-xs font-bold text-amber-800">Reported / Waiting Date</label><input type="date" className="w-full border border-amber-300 p-2.5 rounded-lg text-sm bg-amber-50/50" value={editLogisticsModal.tripData.reported_date ? String(editLogisticsModal.tripData.reported_date).slice(0, 10) : ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, reported_date: e.target.value}})} /></div>
+                <div className="space-y-1"><label className="text-xs font-bold text-emerald-800">Actual Unloading Date</label><input type="date" className="w-full border border-emerald-300 p-2.5 rounded-lg text-sm bg-emerald-50/50" value={(editLogisticsModal.tripData.unloading_date || editLogisticsModal.tripData.finance_unloading_date) ? String(editLogisticsModal.tripData.unloading_date || editLogisticsModal.tripData.finance_unloading_date).slice(0, 10) : ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, unloading_date: e.target.value, finance_unloading_date: e.target.value}})} /></div>
+                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Party Name</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.party_name || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, party_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Owner Name</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.owner_name || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, owner_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">GTA Name</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.gta_name || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, gta_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">LR / Bilty No</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.lr_no || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, lr_no: e.target.value}})} /></div>

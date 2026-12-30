@@ -490,6 +490,7 @@ function Trips() {
       const res = await axios.post(`${API_BASE}/trips/${receiptModal.trip.trip_id}/driver-hisaab`, payload);
       setHisaabEntries(res.data.entries || []);
       setHAmount(''); setHLiters(''); setHPlace(''); setHReason('');
+      fetchTrips();
     } catch (err) { alert("Failed to save driver hisaab entry."); }
   };
 
@@ -498,6 +499,7 @@ function Trips() {
     try {
       const res = await axios.delete(`${API_BASE}/trips/${receiptModal.trip.trip_id}/driver-hisaab/${index}`);
       setHisaabEntries(res.data.entries || []);
+      fetchTrips();
     } catch (err) { alert("Failed to delete entry."); }
   };
 
@@ -1087,6 +1089,7 @@ function Trips() {
                               <select value={hCategory} onChange={(e) => setHCategory(e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-sm font-bold">
                                   <option value="Diesel">Diesel</option>
                                   <option value="Fastag">Fastag</option>
+                                  <option value="Driver Advance">Driver Advance</option>
                                   <option value="Miscellaneous">Miscellaneous</option>
                               </select>
                           </div>

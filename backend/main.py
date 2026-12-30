@@ -1,5 +1,10 @@
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel
 from database import get_db_connection
 from datetime import date, datetime, timedelta, timezone
@@ -36,6 +41,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"], 
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 os.makedirs("uploads", exist_ok=True)
@@ -51,6 +57,56 @@ def safe_float(val):
         return float(val)
     except (ValueError, TypeError):
         return 0.0
+
+DRIVER_ADV_TEXT_RE = re.compile(r'\bADV(?:\.|ANCE\b|\b)', re.IGNORECASE)
+
+def round_nearest_500(val):
+    """Half-up rounding matching Excel ROUND(val/500, 0)*500."""
+    v = safe_float(val)
+    if v <= 0:
+        return 0
+    return int((v / 500.0) + 0.5) * 500
+
+def compute_driver_adv_paid(entries):
+    """Sums driver advance payouts from driver_hisaab_entries only (never client adv_amt)."""
+    if isinstance(entries, str):
+        try:
+            entries = json.loads(entries or '[]')
+        except Exception:
+            return 0.0
+    if not isinstance(entries, list):
+        return 0.0
+    total = 0.0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cat = str(entry.get("category") or "").strip().lower()
+        if cat in ("driver advance", "advance", "driver_advance"):
+            total += safe_float(entry.get("amount"))
+        elif cat == "miscellaneous":
+            text = f"{entry.get('reason') or ''} {entry.get('place') or ''}".strip()
+            if DRIVER_ADV_TEXT_RE.search(text):
+                total += safe_float(entry.get("amount"))
+    return round(total, 2)
+
+def enrich_trip_driver_advance(trip_dict):
+    """Attaches synced driver_adv_round_off, driver_adv_paid, and driver_adv_pending to a trip dict."""
+    if not isinstance(trip_dict, dict):
+        return trip_dict
+    km = safe_float(trip_dict.get("total_km"))
+    driver_adv_round_off = round_nearest_500(km * 3.5)
+    hisaab_adv_paid = compute_driver_adv_paid(trip_dict.get("driver_hisaab_entries"))
+    if hisaab_adv_paid > 0:
+        driver_adv_paid = round(hisaab_adv_paid, 2)
+    elif trip_dict.get("driver_paid"):
+        driver_adv_paid = float(driver_adv_round_off)
+    else:
+        driver_adv_paid = 0.0
+    driver_adv_pending = round(driver_adv_round_off - driver_adv_paid, 2)
+    trip_dict["driver_adv_round_off"] = driver_adv_round_off
+    trip_dict["driver_adv_paid"] = driver_adv_paid
+    trip_dict["driver_adv_pending"] = driver_adv_pending
+    return trip_dict
 
 def get_current_user(request: Request) -> str:
     return request.headers.get("X-Username") or request.headers.get("x-username") or "System"
@@ -894,7 +950,7 @@ def get_active_trips():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, 
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
                    f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                    f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                    f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
@@ -957,6 +1013,7 @@ def get_active_trips():
 
         trip['tracking_reason'] = trip.get('tracking_reason') or ''
         trip['tracking_status'] = trip.get('tracking_status') or 'RUNNING'
+        enrich_trip_driver_advance(trip)
 
     return active_trips
 
@@ -966,7 +1023,7 @@ def get_trip_history():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, 
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
                    f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                    f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                    f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
@@ -975,6 +1032,7 @@ def get_trip_history():
                    f.advance_details, f.fastag_details, f.driver_hisaab_entries, f.loading_charge, f.holding_charge, 
                    f.gst, f.tds, f.extra_deduction, f.unloading_date AS finance_unloading_date
             FROM trips t 
+            LEFT JOIN assets a ON t.vehicle_number = a.vehicle_number 
             LEFT JOIN trip_finances f ON t.trip_id = f.trip_id 
             WHERE t.actual_delivery_date IS NOT NULL 
         ) sub
@@ -999,6 +1057,7 @@ def get_trip_history():
             trip['tracking_location'] = trip.get('tracking_location') or trip.get('destination_city')
             trip['location_source'] = 'MANUAL' if has_manual else 'DEFAULT'
         trip['tracking_status'] = trip.get('tracking_status') or 'WAIT FOR LOAD'
+        enrich_trip_driver_advance(trip)
 
     return res
 
@@ -1008,16 +1067,20 @@ def get_all_trips():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, f.total_km, f.freight_amount, f.balance_payment, f.pod_status AS finance_pod_status,
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
+                   f.total_km, f.freight_amount, f.balance_payment, f.pod_status AS finance_pod_status,
                    f.advance_details, f.fastag_details, f.driver_hisaab_entries, f.driver_advance, f.driver_remaining, f.driver_total,
+                   f.driver_paid, f.driver_payment_date,
                    f.loading_charge, f.holding_charge, f.gst, f.tds, f.extra_deduction, f.adv_amt, f.diesel_liters_needed, f.fastag_estimate, f.bank_account, f.bill_no,
                    f.unloading_date AS finance_unloading_date
             FROM trips t 
+            LEFT JOIN assets a ON t.vehicle_number = a.vehicle_number 
             LEFT JOIN trip_finances f ON t.trip_id = f.trip_id 
         ) sub
         ORDER BY trip_id DESC;
     """)
-    res = [dict(zip([d[0] for d in cursor.description], row)) for row in cursor.fetchall()]
+    cols = [d[0] for d in cursor.description]
+    res = [enrich_trip_driver_advance(dict(zip(cols, row))) for row in cursor.fetchall()]
     cursor.close()
     conn.close()
     return res
@@ -1185,7 +1248,7 @@ def get_track_data(trip_id: str):
         fuel_data = {}
     fuel_data['yesterday_distance'] = get_taabi_yesterday_distance(internal_id)
     res['fuel_analytics'] = fuel_data
-    return res
+    return enrich_trip_driver_advance(res)
 
 @app.get("/trips/details/{trip_id}")
 def get_trip_details(trip_id: int):
@@ -1223,7 +1286,7 @@ def get_trip_details(trip_id: int):
         fuel_data = {}
     fuel_data['yesterday_distance'] = get_taabi_yesterday_distance(internal_id)
     res['fuel_analytics'] = fuel_data
-    return res
+    return enrich_trip_driver_advance(res)
 
 def find_duplicate_bill_no(cursor, bill_no: str, exclude_trip_id: Optional[int] = None):
     clean_bill = str(bill_no or '').strip()
@@ -1465,14 +1528,19 @@ def get_expiring_licenses():
 def get_trips_by_truck(vehicle_no: str):
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, f.freight_amount, f.adv_amt, f.balance_payment, f.total_km 
+        SELECT t.*, f.freight_amount, f.adv_amt, f.balance_payment, f.total_km,
+               f.loading_charge, f.holding_charge, f.gst, f.tds, f.extra_deduction,
+               f.advance_details, f.amount_cleared, f.pod_received_client_date,
+               f.bill_no, f.bank_account,
+               f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid,
+               f.driver_payment_date, f.driver_hisaab_entries
         FROM trips t 
         LEFT JOIN trip_finances f ON t.trip_id = f.trip_id
         WHERE t.vehicle_number = %s
         ORDER BY t.trip_start_date DESC, t.trip_id DESC;
     """, (vehicle_no.upper().strip(),))
     cols = [d[0] for d in cursor.description]
-    res = [dict(zip(cols, row)) for row in cursor.fetchall()]
+    res = [enrich_trip_driver_advance(dict(zip(cols, row))) for row in cursor.fetchall()]
     cursor.close(); conn.close()
     return res
 
@@ -1495,7 +1563,7 @@ def get_trips_by_party(party_name: str):
 def get_trips_by_driver(driver_name: str):
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, f.total_km, f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date, f.diesel_liters_needed, f.diesel_cost, a.mileage
+        SELECT t.*, f.total_km, f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date, f.driver_hisaab_entries, f.diesel_liters_needed, f.diesel_cost, a.mileage
         FROM trips t 
         JOIN assets a ON t.vehicle_number = a.vehicle_number 
         LEFT JOIN trip_finances f ON t.trip_id = f.trip_id
@@ -1503,7 +1571,7 @@ def get_trips_by_driver(driver_name: str):
         ORDER BY t.trip_start_date DESC;
     """, (driver_name,))
     cols = [d[0] for d in cursor.description]
-    res = [dict(zip(cols, row)) for row in cursor.fetchall()]
+    res = [enrich_trip_driver_advance(dict(zip(cols, row))) for row in cursor.fetchall()]
     cursor.close(); conn.close()
     return res
 
@@ -1728,6 +1796,536 @@ def get_employee_ledger_entries(employee: Optional[str] = None, month: Optional[
         return [dict(zip(cols, row)) for row in cursor.fetchall()]
     except Exception:
         return []
+    finally:
+        cursor.close()
+        conn.close()
+
+# --- VEHICLE-WISE FREIGHT LEDGER (.XLSX) BUILDER & EXPORT ---
+def _parse_excel_date(val):
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+def _format_dmy_str(val) -> str:
+    d = _parse_excel_date(val)
+    return d.strftime("%d/%m/%Y") if d else ""
+
+def _excel_num(val):
+    v = safe_float(val)
+    if abs(v) < 1e-9:
+        return None
+    return int(v) if v == int(v) else round(v, 2)
+
+def _build_advance_cell_and_dates(trip: dict):
+    raw_adv = trip.get("advance_details")
+    if isinstance(raw_adv, str):
+        try:
+            adv_list = json.loads(raw_adv or "[]")
+        except Exception:
+            adv_list = []
+    elif isinstance(raw_adv, list):
+        adv_list = raw_adv
+    else:
+        adv_list = []
+
+    valid_advs = [a for a in adv_list if isinstance(a, dict) and safe_float(a.get("amount")) > 0]
+    if len(valid_advs) > 1:
+        parts = []
+        for a in valid_advs:
+            amt = safe_float(a.get("amount"))
+            parts.append(str(int(amt) if amt == int(amt) else round(amt, 2)))
+        adv_val = "=" + "+".join(parts)
+    elif len(valid_advs) == 1:
+        amt = safe_float(valid_advs[0].get("amount"))
+        adv_val = int(amt) if amt == int(amt) else round(amt, 2)
+    else:
+        fallback = safe_float(trip.get("adv_amt"))
+        if abs(fallback) < 1e-9:
+            adv_val = None
+        else:
+            adv_val = int(fallback) if fallback == int(fallback) else round(fallback, 2)
+
+    dates = [_format_dmy_str(a.get("date")) for a in valid_advs]
+    dates = [d for d in dates if d]
+    adv_dates_str = "+".join(dates) if dates else None
+    return adv_val, adv_dates_str
+
+def _sanitize_vehicle_sheet_names(vehicle_keys: List[str]) -> dict:
+    last4_counts = {}
+    for clean_vn in vehicle_keys:
+        l4 = _extract_last4_digits(clean_vn)
+        if l4:
+            last4_counts[l4] = last4_counts.get(l4, 0) + 1
+
+    used_lower = {"summary", "all trips"}
+    sheet_map = {}
+    for clean_vn in vehicle_keys:
+        l4 = _extract_last4_digits(clean_vn)
+        candidate = clean_vn if (not l4 or last4_counts.get(l4, 0) > 1) else l4
+        candidate = re.sub(r'[\\/*?:\[\]]', '', str(candidate or '')).strip() or "VEHICLE"
+        candidate = candidate[:31]
+        final_name = candidate
+        suffix = 2
+        while final_name.lower() in used_lower:
+            tag = f"_{suffix}"
+            final_name = f"{candidate[:31 - len(tag)]}{tag}"
+            suffix += 1
+        used_lower.add(final_name.lower())
+        sheet_map[clean_vn] = final_name
+    return sheet_map
+
+def _populate_freight_sheet(ws, trips: List[dict], use_last4_vehicle: bool = True, include_extra_cols: bool = False) -> int:
+    headers = [
+        "DATE", "FROM", "TO", "VEHICLE NO", "PARTY", "OWNER NAME",
+        "FREIGHT", "UNLOADING", "HOLDING", "GST", "TOTAL FREIGHT",
+        "ADVANCE", "ADVANCE DATE", "TDS", "200", "BALANCE"
+    ]
+    if include_extra_cols:
+        headers.extend(["POD RECEIVED DATE", "GTA", "L R NO.", "EWAY BILL & DATE"])
+
+    last_col_idx = len(headers)
+    last_col_letter = get_column_letter(last_col_idx)
+
+    header_fill = PatternFill(fill_type="solid", start_color="F4A261", end_color="F4A261")
+    header_font = Font(name="Calibri", size=11, bold=True, color="000000")
+    header_border = Border(
+        left=Side(style="thin", color="334155"),
+        right=Side(style="thin", color="334155"),
+        top=Side(style="thin", color="334155"),
+        bottom=Side(style="thin", color="334155"),
+    )
+    cell_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+    zebra_fill = PatternFill(fill_type="solid", start_color="F8FAFC", end_color="F8FAFC")
+    white_fill = PatternFill(fill_type="solid", start_color="FFFFFF", end_color="FFFFFF")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+
+    ws.row_dimensions[1].height = 28
+    for c_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=h)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.border = header_border
+        cell.alignment = Alignment(
+            horizontal="left" if c_idx in (2, 3, 5, 13) else "center",
+            vertical="center",
+        )
+
+    sorted_trips = sorted(
+        trips,
+        key=lambda t: (
+            _parse_excel_date(t.get("trip_start_date")) or date(9999, 12, 31),
+            int(t.get("trip_id") or 0),
+        ),
+    )
+
+    for idx, t in enumerate(sorted_trips):
+        r = idx + 2
+        raw_vn = str(t.get("vehicle_number") or "").strip().upper()
+        veh_display = (_extract_last4_digits(raw_vn) or raw_vn) if use_last4_vehicle else raw_vn
+        adv_val, adv_dates_str = _build_advance_cell_and_dates(t)
+        balance_val = 0 if t.get("amount_cleared") else f"=K{r}-SUM(L{r},N{r},O{r})"
+
+        row_values = [
+            _parse_excel_date(t.get("trip_start_date")),
+            str(t.get("source_city") or "").strip().upper() or None,
+            str(t.get("destination_city") or "").strip().upper() or None,
+            veh_display or None,
+            str(t.get("party_name") or "").strip().upper() or None,
+            str(t.get("owner_name") or "").strip().upper() or None,
+            _excel_num(t.get("freight_amount")),
+            _excel_num(t.get("loading_charge")),
+            _excel_num(t.get("holding_charge")),
+            _excel_num(t.get("gst")),
+            f"=SUM(G{r}:J{r})",
+            adv_val,
+            adv_dates_str,
+            _excel_num(t.get("tds")),
+            _excel_num(t.get("extra_deduction")),
+            balance_val,
+        ]
+
+        if include_extra_cols:
+            eway_bill = str(t.get("eway_bill") or "").strip()
+            eway_exp = _format_dmy_str(t.get("eway_bill_expiry"))
+            eway_str = f"{eway_bill} (Exp: {eway_exp})" if (eway_bill and eway_exp) else (eway_bill or None)
+            row_values.extend([
+                _parse_excel_date(t.get("pod_received_client_date")),
+                str(t.get("gta_name") or "").strip().upper() or None,
+                str(t.get("lr_no") or "").strip() or None,
+                eway_str,
+            ])
+
+        row_fill = zebra_fill if idx % 2 == 1 else white_fill
+        for c_idx, val in enumerate(row_values, start=1):
+            cell = ws.cell(row=r, column=c_idx, value=val)
+            cell.font = body_font
+            cell.fill = row_fill
+            cell.border = cell_border
+            if c_idx in (1, 17):
+                cell.number_format = "DD/MM/YYYY"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx in (4, 6):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx in (7, 8, 9, 10, 12, 14, 15):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 11:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 16:
+                cell.number_format = '#,##0.00;-#,##0.00;"-"'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    last_data_row = len(sorted_trips) + 1
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{last_col_letter}{max(1, last_data_row)}"
+
+    if len(sorted_trips) >= 1:
+        settled_rule = FormulaRule(
+            formula=["$P2=0"],
+            stopIfTrue=True,
+            fill=PatternFill(fill_type="solid", start_color="BBF7D0", end_color="BBF7D0"),
+            font=Font(name="Calibri", size=10, color="064E3B"),
+        )
+        overpaid_rule = FormulaRule(
+            formula=["$P2<0"],
+            stopIfTrue=True,
+            fill=PatternFill(fill_type="solid", start_color="FEE2E2", end_color="FEE2E2"),
+            font=Font(name="Calibri", size=10, color="7F1D1D"),
+        )
+        cf_range = f"A2:{last_col_letter}{last_data_row}"
+        ws.conditional_formatting.add(cf_range, settled_rule)
+        ws.conditional_formatting.add(cf_range, overpaid_rule)
+
+        total_r = last_data_row + 1
+        total_fill = PatternFill(fill_type="solid", start_color="E2E8F0", end_color="E2E8F0")
+        total_font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+        total_border = Border(
+            top=Side(style="thin", color="0F172A"),
+            bottom=Side(style="double", color="0F172A"),
+            left=Side(style="thin", color="CBD5E1"),
+            right=Side(style="thin", color="CBD5E1"),
+        )
+        sum_formats = {
+            7: "#,##0",
+            8: "#,##0",
+            9: "#,##0",
+            10: "#,##0",
+            11: "#,##0.00",
+            12: "#,##0",
+            14: "#,##0",
+            15: "#,##0",
+            16: '#,##0.00;-#,##0.00;"-"',
+        }
+        for c_idx in range(1, last_col_idx + 1):
+            col_l = get_column_letter(c_idx)
+            cell = ws.cell(row=total_r, column=c_idx)
+            cell.font = total_font
+            cell.fill = total_fill
+            cell.border = total_border
+            if c_idx == 5:
+                cell.value = "TOTAL"
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            elif c_idx in sum_formats:
+                cell.value = f"=SUM({col_l}2:{col_l}{last_data_row})"
+                cell.number_format = sum_formats[c_idx]
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.value = None
+
+    widths = {
+        "A": 13, "B": 16, "C": 16, "D": 14, "E": 42, "F": 13,
+        "G": 13, "H": 12, "I": 12, "J": 12, "K": 15, "L": 14,
+        "M": 24, "N": 12, "O": 12, "P": 16,
+        "Q": 18, "R": 18, "S": 16, "T": 26,
+    }
+    for c_idx in range(1, last_col_idx + 1):
+        col_l = get_column_letter(c_idx)
+        ws.column_dimensions[col_l].width = widths.get(col_l, 15)
+
+    return max(1, last_data_row)
+
+def _populate_summary_sheet(ws, vehicle_tabs: List[tuple]):
+    headers = [
+        "VEHICLE NO", "TOTAL TRIPS", "TOTAL FREIGHT", "TOTAL ADVANCE",
+        "TOTAL TDS", "TOTAL 200", "TOTAL BALANCE", "STATUS"
+    ]
+    header_fill = PatternFill(fill_type="solid", start_color="F4A261", end_color="F4A261")
+    header_font = Font(name="Calibri", size=11, bold=True, color="000000")
+    header_border = Border(
+        left=Side(style="thin", color="334155"),
+        right=Side(style="thin", color="334155"),
+        top=Side(style="thin", color="334155"),
+        bottom=Side(style="thin", color="334155"),
+    )
+    cell_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+
+    ws.row_dimensions[1].height = 28
+    for c_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=h)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.border = header_border
+        cell.alignment = Alignment(horizontal="center" if c_idx in (1, 2, 8) else "right", vertical="center")
+
+    for idx, (display_plate, sheet_name, last_data_row) in enumerate(vehicle_tabs):
+        r = idx + 2
+        esc = sheet_name.replace("'", "''")
+        vals = [
+            display_plate,
+            f"=COUNTA('{esc}'!A2:A{last_data_row})" if last_data_row >= 2 else 0,
+            f"=SUM('{esc}'!K2:K{last_data_row})" if last_data_row >= 2 else 0,
+            f"=SUM('{esc}'!L2:L{last_data_row})" if last_data_row >= 2 else 0,
+            f"=SUM('{esc}'!N2:N{last_data_row})" if last_data_row >= 2 else 0,
+            f"=SUM('{esc}'!O2:O{last_data_row})" if last_data_row >= 2 else 0,
+            f"=SUM('{esc}'!P2:P{last_data_row})" if last_data_row >= 2 else 0,
+            f'=IF(G{r}=0,"All Clear","Pending")',
+        ]
+        for c_idx, val in enumerate(vals, start=1):
+            cell = ws.cell(row=r, column=c_idx, value=val)
+            cell.font = body_font
+            cell.border = cell_border
+            if c_idx == 1:
+                cell.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx == 2:
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx == 3:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx in (4, 5, 6):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 7:
+                cell.number_format = '#,##0.00;-#,##0.00;"-"'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    last_summary_row = len(vehicle_tabs) + 1
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:H{max(1, last_summary_row)}"
+
+    if len(vehicle_tabs) >= 1:
+        settled_rule = FormulaRule(
+            formula=["$G2=0"],
+            stopIfTrue=True,
+            fill=PatternFill(fill_type="solid", start_color="BBF7D0", end_color="BBF7D0"),
+            font=Font(name="Calibri", size=10, color="064E3B"),
+        )
+        overpaid_rule = FormulaRule(
+            formula=["$G2<0"],
+            stopIfTrue=True,
+            fill=PatternFill(fill_type="solid", start_color="FEE2E2", end_color="FEE2E2"),
+            font=Font(name="Calibri", size=10, color="7F1D1D"),
+        )
+        ws.conditional_formatting.add(f"A2:H{last_summary_row}", settled_rule)
+        ws.conditional_formatting.add(f"A2:H{last_summary_row}", overpaid_rule)
+
+        total_r = last_summary_row + 1
+        total_fill = PatternFill(fill_type="solid", start_color="E2E8F0", end_color="E2E8F0")
+        total_font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+        total_border = Border(
+            top=Side(style="thin", color="0F172A"),
+            bottom=Side(style="double", color="0F172A"),
+            left=Side(style="thin", color="CBD5E1"),
+            right=Side(style="thin", color="CBD5E1"),
+        )
+        summary_formats = {
+            2: "#,##0",
+            3: "#,##0.00",
+            4: "#,##0",
+            5: "#,##0",
+            6: "#,##0",
+            7: '#,##0.00;-#,##0.00;"-"',
+        }
+        for c_idx in range(1, 9):
+            col_l = get_column_letter(c_idx)
+            cell = ws.cell(row=total_r, column=c_idx)
+            cell.font = total_font
+            cell.fill = total_fill
+            cell.border = total_border
+            if c_idx == 1:
+                cell.value = "TOTAL"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx in summary_formats:
+                cell.value = f"=SUM({col_l}2:{col_l}{last_summary_row})"
+                cell.number_format = summary_formats[c_idx]
+                cell.alignment = Alignment(horizontal="center" if c_idx == 2 else "right", vertical="center")
+            else:
+                cell.value = f'=IF(G{total_r}=0,"All Clear","Pending")'
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for col_l, width in {"A": 18, "B": 13, "C": 16, "D": 16, "E": 13, "F": 13, "G": 17, "H": 14}.items():
+        ws.column_dimensions[col_l].width = width
+
+def build_vehicle_ledger_workbook(
+    trips: List[dict],
+    vehicle_no: Optional[str] = None,
+    include_extra_cols: bool = False,
+    use_last4_vehicle: bool = True,
+) -> openpyxl.Workbook:
+    wb = openpyxl.Workbook()
+    if vehicle_no:
+        target_clean = clean_vehicle(vehicle_no) or str(vehicle_no).strip().upper()
+        l4 = _extract_last4_digits(target_clean)
+        sheet_title = re.sub(r'[\\/*?:\[\]]', '', l4 or target_clean)[:31] or "VEHICLE"
+        ws = wb.active
+        ws.title = sheet_title
+        _populate_freight_sheet(ws, trips, use_last4_vehicle=use_last4_vehicle, include_extra_cols=include_extra_cols)
+        return wb
+
+    summary_ws = wb.active
+    summary_ws.title = "SUMMARY"
+    all_ws = wb.create_sheet(title="ALL TRIPS")
+    _populate_freight_sheet(all_ws, trips, use_last4_vehicle=use_last4_vehicle, include_extra_cols=include_extra_cols)
+
+    grouped = {}
+    display_plates = {}
+    for t in trips:
+        raw_vn = str(t.get("vehicle_number") or "").strip().upper()
+        clean_vn = clean_vehicle(raw_vn) or (raw_vn or "UNKNOWN")
+        grouped.setdefault(clean_vn, []).append(t)
+        if clean_vn not in display_plates or len(raw_vn) > len(display_plates[clean_vn]):
+            display_plates[clean_vn] = raw_vn or clean_vn
+
+    sorted_keys = sorted(grouped.keys(), key=lambda k: (_extract_last4_digits(k) or k, k))
+    sheet_names = _sanitize_vehicle_sheet_names(sorted_keys)
+
+    vehicle_tabs = []
+    for clean_vn in sorted_keys:
+        s_name = sheet_names[clean_vn]
+        v_ws = wb.create_sheet(title=s_name)
+        last_data_row = _populate_freight_sheet(
+            v_ws,
+            grouped[clean_vn],
+            use_last4_vehicle=use_last4_vehicle,
+            include_extra_cols=include_extra_cols,
+        )
+        vehicle_tabs.append((display_plates[clean_vn], s_name, last_data_row))
+
+    _populate_summary_sheet(summary_ws, vehicle_tabs)
+    return wb
+
+@app.get("/export/vehicle-ledger-xlsx")
+def export_vehicle_ledger_xlsx(
+    request: Request,
+    vehicle_no: Optional[str] = None,
+    status: Optional[str] = "all",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    include_extra_cols: bool = False,
+    use_last4_vehicle: bool = True,
+):
+    current_user = get_current_user(request)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        query = """
+            SELECT t.*, a.driver_name, a.mileage,
+                   f.freight_amount, f.loading_charge, f.holding_charge, f.gst,
+                   f.adv_amt, f.advance_details, f.tds, f.extra_deduction,
+                   f.balance_payment, f.amount_cleared, f.pod_received_client_date,
+                   f.bill_no, f.bank_account
+            FROM trips t
+            LEFT JOIN trip_finances f ON t.trip_id = f.trip_id
+            LEFT JOIN assets a ON t.vehicle_number = a.vehicle_number
+            WHERE 1=1
+        """
+        params = []
+        status_norm = (status or "all").strip().lower()
+        if status_norm == "active":
+            query += " AND t.actual_delivery_date IS NULL"
+        elif status_norm == "completed":
+            query += " AND t.actual_delivery_date IS NOT NULL"
+
+        if start_date:
+            try:
+                s_date = date.fromisoformat(str(start_date).strip()[:10])
+                query += " AND t.trip_start_date >= %s"
+                params.append(s_date)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid start_date format. Expected YYYY-MM-DD.")
+
+        if end_date:
+            try:
+                e_date = date.fromisoformat(str(end_date).strip()[:10])
+                query += " AND t.trip_start_date <= %s"
+                params.append(e_date)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid end_date format. Expected YYYY-MM-DD.")
+
+        query += " ORDER BY t.trip_start_date ASC NULLS LAST, t.trip_id ASC;"
+        cursor.execute(query, tuple(params))
+        cols = [d[0] for d in cursor.description]
+        trips = [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+        if vehicle_no and str(vehicle_no).strip():
+            v_query = clean_vehicle(vehicle_no)
+            if v_query and re.search(r"[A-Z]", v_query):
+                exact_matches = [t for t in trips if clean_vehicle(t.get("vehicle_number")) == v_query]
+                trips = exact_matches if exact_matches else [t for t in trips if is_vehicle_match(vehicle_no, t.get("vehicle_number"))]
+            else:
+                trips = [t for t in trips if is_vehicle_match(vehicle_no, t.get("vehicle_number"))]
+
+        wb = build_vehicle_ledger_workbook(
+            trips=trips,
+            vehicle_no=vehicle_no.strip() if (vehicle_no and str(vehicle_no).strip()) else None,
+            include_extra_cols=include_extra_cols,
+            use_last4_vehicle=use_last4_vehicle,
+        )
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+
+        veh_tag = clean_vehicle(vehicle_no) if (vehicle_no and str(vehicle_no).strip()) else "ALL_VEHICLES"
+        date_tag = f"{start_date or 'ALL'}_to_{end_date or 'ALL'}" if (start_date or end_date) else date.today().isoformat()
+        filename = f"Vehicle_Freight_Ledger_{veh_tag}_{date_tag}.xlsx"
+
+        try:
+            cursor.execute(
+                "INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)",
+                ("Vehicle Excel Export", f"Exported {len(trips)} trips ({veh_tag}) to {filename}", current_user),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
     finally:
         cursor.close()
         conn.close()

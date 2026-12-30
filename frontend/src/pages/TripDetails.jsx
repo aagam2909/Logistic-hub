@@ -170,6 +170,28 @@ function TripDetails() {
   const rawBalance = finalTotalAmount - (totalAdvances + tdsAmount + extraDeduction);
   const balancePayment = (trip?.amount_cleared || rawBalance <= 0) ? 0.00 : rawBalance;
 
+  const tripKm = parseFloat(finance.total_km || trip.total_km || 0);
+  const driverAdvAuto = parseFloat(trip.driver_advance) || (tripKm * 3.5);
+  const driverAdvRoundOff = driverAdvAuto <= 0 ? 0 : Math.floor((driverAdvAuto / 500) + 0.5) * 500;
+  const hisaabAdvPaid = (hisaabEntries || []).reduce((sum, item) => {
+    if (!item || typeof item !== 'object') return sum;
+    const cat = String(item.category || '').trim().toLowerCase();
+    if (cat === 'driver advance' || cat === 'advance' || cat === 'driver_advance') {
+      return sum + (parseFloat(item.amount) || 0);
+    }
+    if (cat === 'miscellaneous') {
+      const text = `${item.reason || ''} ${item.place || ''}`.trim();
+      if (/\bADV(?:\.|ANCE\b|\b)/i.test(text)) {
+        return sum + (parseFloat(item.amount) || 0);
+      }
+    }
+    return sum;
+  }, 0);
+  const syncedDriverAdvPaid = hisaabAdvPaid > 0
+    ? parseFloat(hisaabAdvPaid.toFixed(2))
+    : (trip.driver_paid ? driverAdvRoundOff : 0);
+  const syncedDriverAdvPending = parseFloat((driverAdvRoundOff - syncedDriverAdvPaid).toFixed(2));
+
   const gstHalf = (gstAmount / 2).toFixed(2);
   const isIGST = trip?.source_city?.toLowerCase() !== trip?.destination_city?.toLowerCase(); 
   const isGstEnabled = finance.gst_enabled;
@@ -379,6 +401,9 @@ function TripDetails() {
                   <div className="bg-blue-50/50 border border-blue-100 rounded-xl p-4 grid grid-cols-2 gap-x-8 gap-y-4 mb-6 text-sm">
                       <div className="flex justify-between items-center border-b border-gray-200 pb-2"><span className="font-semibold text-gray-700">Driver Advance (₹3.5/km)</span><span className="font-bold text-slate-900">₹{trip.driver_advance || 0}</span></div>
                       <div className="flex justify-between items-center border-b border-gray-200 pb-2"><span className="font-semibold text-gray-700">Remaining Balance (₹1.0/km)</span><span className="font-bold text-slate-900">₹{trip.driver_remaining || 0}</span></div>
+                      <div className="flex justify-between items-center border-b border-gray-200 pb-2"><span className="font-semibold text-gray-700">Adv Round Off (Nearest ₹500)</span><span className="font-bold text-slate-900">₹{driverAdvRoundOff}</span></div>
+                      <div className="flex justify-between items-center border-b border-gray-200 pb-2"><span className="font-semibold text-gray-700">Driver Advance Paid</span><span className="font-bold text-emerald-700">₹{syncedDriverAdvPaid}</span></div>
+                      <div className="flex justify-between items-center border-b border-gray-200 pb-2 col-span-2"><span className="font-semibold text-gray-700">Driver Advance Pending</span><span className={`font-bold ${syncedDriverAdvPending > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>₹{syncedDriverAdvPending}</span></div>
                       <div className="flex justify-between items-center border-b border-gray-200 pb-2 col-span-2 bg-blue-100 p-2 rounded"><span className="font-extrabold text-gray-900">Total Driver Pay (₹4.5/km)</span><span className="font-extrabold text-slate-700">₹{trip.driver_total || 0}</span></div>
                   </div>
 
