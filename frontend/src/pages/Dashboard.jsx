@@ -485,10 +485,46 @@ function MultiOptionReconcileModal({ isOpen, onClose, onSyncComplete }) {
                   {result.message || `Imported ${result.entries_added ?? 0} new, ${result.duplicates_overwritten || 0} duplicate(s) overwritten`}
                 </span>
               </p>
+              <div className="flex flex-wrap gap-1.5 mt-2 text-[11px] font-semibold">
+                {result.records_parsed !== undefined && (
+                  <span className="bg-white/80 border border-emerald-200 rounded-md px-2 py-0.5 text-slate-700">
+                    Parsed: {result.records_parsed}
+                  </span>
+                )}
+                <span className="bg-white/80 border border-emerald-200 rounded-md px-2 py-0.5 text-emerald-800">
+                  Added: {result.entries_added ?? 0}
+                </span>
+                {(result.duplicates_overwritten || 0) > 0 && (
+                  <span className="bg-amber-100/80 border border-amber-200 rounded-md px-2 py-0.5 text-amber-800">
+                    Overwritten: {result.duplicates_overwritten}
+                  </span>
+                )}
+                {(result.unmatched_records || 0) > 0 && (
+                  <span className="bg-rose-100/80 border border-rose-200 rounded-md px-2 py-0.5 text-rose-800">
+                    Unmatched: {result.unmatched_records}
+                  </span>
+                )}
+              </div>
               {result.duplicates_skipped > 0 && (
-                <p className="text-emerald-700 mt-0.5">• {result.duplicates_skipped} duplicate entries safely skipped.</p>
+                <p className="text-emerald-700 mt-1.5">• {result.duplicates_skipped} duplicate entries safely skipped.</p>
               )}
             </div>
+
+            {Array.isArray(result.parse_errors) && result.parse_errors.length > 0 && (
+              <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900">
+                <p className="font-bold flex items-center gap-1.5 text-rose-800">
+                  <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+                  <span>File Parse Errors ({result.parse_errors.length})</span>
+                </p>
+                <ul className="mt-1.5 max-h-28 overflow-y-auto space-y-1 text-[11px] font-mono">
+                  {result.parse_errors.map((errMsg, idx) => (
+                    <li key={idx} className="bg-white/80 border border-rose-200 rounded px-2 py-1">
+                      {errMsg}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {result.duplicates_overwritten > 0 && (
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">

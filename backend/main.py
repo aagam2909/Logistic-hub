@@ -17,12 +17,13 @@ import requests
 import shutil
 import json
 import time
+import traceback
 import threading
 import concurrent.futures
 import pandas as pd
 from dotenv import load_dotenv
 from typing import Optional, List
-from vendor_reconcile import parse_vendor_file
+from vendor_reconcile import parse_vendor_file, parse_vendor_file_detailed
 
 load_dotenv()
 TAABI_API_KEY = (os.getenv("TAABI_API_KEY") or "").strip()
@@ -127,7 +128,10 @@ def is_vehicle_match(sheet_veh, db_veh):
         return False
     if s == d:
         return True
-    
+    # Avoid false partial suffix matches on 17-char VIN/chassis IDs without 4 trailing digits
+    if (len(s) == 17 and not re.search(r'\d{4}$', s)) or (len(d) == 17 and not re.search(r'\d{4}$', d)):
+        return False
+
     digits_s = re.sub(r'\D', '', s)
     digits_d = re.sub(r'\D', '', d)
     if len(digits_s) >= 4 and len(digits_d) >= 4:
@@ -2330,7 +2334,135 @@ def export_vehicle_ledger_xlsx(
         cursor.close()
         conn.close()
 
-# UNIFIED RECONCILER WITH NEXT-TRIP PRIORITY & PREVIOUS-TRIP FALLBACK
+def _norm_reconcile_fp(val):
+    return str(val or "").lstrip("'").strip().upper()
+
+
+def _norm_reconcile_place(val):
+    return re.sub(r"[^a-z0-9]+", "", str(val or "").lower())
+
+
+def _chronological_sort_key(entry):
+    d = str(entry.get("date") or "")[:10]
+    t_raw = str(entry.get("txn_time") or "").strip()
+    m = re.match(r"^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$", t_raw)
+    if m:
+        dd, mm, yyyy, hhmm = m.groups()
+        return f"{yyyy}-{mm}-{dd} {hhmm or '00:00'}"
+    m2 = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$", t_raw)
+    if m2:
+        yyyy, mm, dd, hhmm = m2.groups()
+        return f"{yyyy}-{mm}-{dd} {hhmm or '00:00'}"
+    return f"{d} 00:00" if d else "0000-00-00 00:00"
+
+
+def _find_target_trip_for_record(trips_for_v, rec_date):
+    if not trips_for_v:
+        return None
+    for idx, t_data in enumerate(trips_for_v):
+        curr_start = t_data["start"]
+        buffered_start = (
+            (datetime.strptime(curr_start, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            if idx == 0
+            else curr_start
+        )
+        t_deliv = t_data.get("deliv")
+        next_start = trips_for_v[idx + 1]["start"] if idx + 1 < len(trips_for_v) else None
+
+        if t_deliv:
+            if buffered_start <= rec_date <= t_deliv:
+                return t_data
+        elif next_start:
+            if buffered_start <= rec_date < next_start:
+                return t_data
+        else:
+            if buffered_start <= rec_date:
+                return t_data
+
+    future_trips = [t for t in trips_for_v if t["start"] >= rec_date]
+    if future_trips:
+        return min(future_trips, key=lambda t: (t["start"], t["trip_id"]))
+
+    past_trips = [t for t in trips_for_v if t["start"] <= rec_date]
+    if past_trips:
+        return max(past_trips, key=lambda t: (t["start"], t["trip_id"]))
+
+    return trips_for_v[-1]
+
+
+def _pop_global_duplicate(trips_for_v, list_key, dirty_key, rec, kind):
+    """Finds & removes an existing duplicate entry across ALL trips of a vehicle.
+    Matches normalized fingerprint first, then manual/legacy fallback (never overriding conflicting fingerprints).
+    """
+    rec_fp = _norm_reconcile_fp(rec.get("fingerprint"))
+    rec_date = str(rec.get("date") or "")[:10]
+    rec_amt = safe_float(rec.get("amount"))
+    rec_liters = safe_float(rec.get("liters"))
+    rec_place = _norm_reconcile_place(rec.get("place"))
+
+    if rec_fp:
+        for t_data in trips_for_v:
+            lst = t_data[list_key]
+            for i, entry in enumerate(lst):
+                if _norm_reconcile_fp(entry.get("fingerprint")) == rec_fp:
+                    removed = lst.pop(i)
+                    t_data[dirty_key] = True
+                    return t_data, removed
+
+    for t_data in trips_for_v:
+        lst = t_data[list_key]
+        for i, entry in enumerate(lst):
+            if kind == "FASTAG" and str(entry.get("place") or "").strip().upper() == "MANUAL_LUMPSUM":
+                continue
+            if kind == "DIESEL" and str(entry.get("category") or "").strip().lower() != "diesel":
+                continue
+            entry_fp = _norm_reconcile_fp(entry.get("fingerprint"))
+            if entry_fp and rec_fp and entry_fp != rec_fp:
+                continue
+            if str(entry.get("date") or "")[:10] != rec_date:
+                continue
+            if abs(safe_float(entry.get("amount")) - rec_amt) >= 0.01:
+                continue
+
+            if kind == "FASTAG":
+                if _norm_reconcile_place(entry.get("place")) == rec_place:
+                    removed = lst.pop(i)
+                    t_data[dirty_key] = True
+                    return t_data, removed
+            else:
+                entry_liters = safe_float(entry.get("liters"))
+                liters_match = abs(entry_liters - rec_liters) < 0.1 or entry_liters == 0.0
+                place_match = bool(rec_place) and _norm_reconcile_place(entry.get("place")) == rec_place
+                if liters_match or place_match:
+                    removed = lst.pop(i)
+                    t_data[dirty_key] = True
+                    return t_data, removed
+
+    return None, None
+
+
+def _upsert_trip_finance_field(cursor, trip_id, col_name, payload_json, extra_cols=None):
+    if extra_cols:
+        col_sql = ", ".join(f"{col_name} = %s" if k == col_name else f"{k} = %s" for k in [col_name, *extra_cols.keys()])
+        vals = [payload_json, *extra_cols.values(), trip_id]
+        cursor.execute(f"UPDATE trip_finances SET {col_sql} WHERE trip_id = %s;", tuple(vals))
+        if cursor.rowcount == 0:
+            all_cols = ["trip_id", col_name, *extra_cols.keys()]
+            placeholders = ", ".join(["%s"] * len(all_cols))
+            cursor.execute(
+                f"INSERT INTO trip_finances ({', '.join(all_cols)}) VALUES ({placeholders});",
+                (trip_id, payload_json, *extra_cols.values()),
+            )
+    else:
+        cursor.execute(f"UPDATE trip_finances SET {col_name} = %s WHERE trip_id = %s;", (payload_json, trip_id))
+        if cursor.rowcount == 0:
+            cursor.execute(
+                f"INSERT INTO trip_finances (trip_id, {col_name}) VALUES (%s, %s);",
+                (trip_id, payload_json),
+            )
+
+
+# UNIFIED RECONCILER WITH NEXT-TRIP PRIORITY & GLOBAL DUPLICATE OVERWRITE
 @app.post("/reconcile/upload-statements")
 async def reconcile_statements(
     request: Request,
@@ -2344,9 +2476,16 @@ async def reconcile_statements(
     summary = {
         "statement_type": statement_type,
         "files_processed": len(files),
+        "records_parsed": 0,
         "entries_added": 0,
+        "duplicates_overwritten": 0,
+        "duplicates_found": 0,
         "duplicates_skipped": 0,
-        "unmatched_records": 0
+        "unmatched_records": 0,
+        "unmatched_vehicles": {},
+        "overwritten_details": [],
+        "parse_errors": [],
+        "message": "",
     }
 
     try:
@@ -2360,19 +2499,24 @@ async def reconcile_statements(
         trip_rows = cursor.fetchall()
 
         all_records = []
+        parse_errors = []
         for file in files:
             file_bytes = await file.read()
-            parsed = parse_vendor_file(file_bytes, file.filename)
+            parsed, errs = parse_vendor_file_detailed(file_bytes, file.filename or "statement")
             all_records.extend(parsed)
+            parse_errors.extend(errs)
+
+        summary["records_parsed"] = len(all_records)
+        summary["parse_errors"] = parse_errors
 
         trip_cache = {}
         vehicle_trips = {}
         for t in trip_rows:
             t_trip_id, t_veh, t_start, t_deliv, f_tag, d_hisaab, d_adv = t
-            fastag_list = json.loads(f_tag) if isinstance(f_tag, str) else (f_tag or [])
-            hisaab_list = json.loads(d_hisaab) if isinstance(d_hisaab, str) else (d_hisaab or [])
-            adv_list = json.loads(d_adv) if isinstance(d_adv, str) else (d_adv or [])
-            
+            fastag_list = json.loads(f_tag) if isinstance(f_tag, str) else (list(f_tag) if f_tag else [])
+            hisaab_list = json.loads(d_hisaab) if isinstance(d_hisaab, str) else (list(d_hisaab) if d_hisaab else [])
+            adv_list = json.loads(d_adv) if isinstance(d_adv, str) else (list(d_adv) if d_adv else [])
+
             t_data = {
                 "trip_id": t_trip_id,
                 "vehicle": t_veh,
@@ -2383,122 +2527,120 @@ async def reconcile_statements(
                 "adv_list": adv_list,
                 "dirty_fastag": False,
                 "dirty_hisaab": False,
-                "dirty_adv": False
+                "dirty_adv": False,
             }
             trip_cache[t_trip_id] = t_data
 
             veh_clean = clean_vehicle(t_veh)
             if veh_clean:
-                if veh_clean not in vehicle_trips:
-                    vehicle_trips[veh_clean] = []
-                vehicle_trips[veh_clean].append(t_data)
+                vehicle_trips.setdefault(veh_clean, []).append(t_data)
 
         for veh_clean in vehicle_trips:
-            vehicle_trips[veh_clean].sort(key=lambda x: x["start"])
+            vehicle_trips[veh_clean].sort(key=lambda x: (x["start"], x["trip_id"]))
 
         for rec in all_records:
             veh = rec.get("vehicle")
-            rec_date = rec.get("date")
+            rec_date = str(rec.get("date") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
             fp = rec.get("fingerprint")
+            rec_type = rec.get("type")
 
             trips_for_v = []
             if veh:
                 v_clean = clean_vehicle(veh)
-                for db_veh, t_list in vehicle_trips.items():
-                    if is_vehicle_match(v_clean, db_veh):
-                        trips_for_v = t_list
-                        break
+                if v_clean:
+                    for db_veh, t_list in vehicle_trips.items():
+                        if is_vehicle_match(v_clean, db_veh):
+                            trips_for_v.extend(t_list)
+                    trips_for_v.sort(key=lambda x: (x["start"], x["trip_id"]))
 
-            target_trip = None
-            if trips_for_v:
-                for idx, t_data in enumerate(trips_for_v):
-                    curr_start = t_data["start"]
-                    buffered_start = (datetime.strptime(curr_start, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d") if idx == 0 else curr_start
-                    
-                    t_deliv = t_data.get("deliv")
-                    
-                    if t_deliv:
-                        if buffered_start <= rec_date <= t_deliv:
-                            target_trip = t_data
-                            break
-                    else:
-                        if buffered_start <= rec_date:
-                            target_trip = t_data
-                            break
+            target_trip = _find_target_trip_for_record(trips_for_v, rec_date)
 
+            # 1. FASTAG TOLLS ALLOCATION (GLOBAL DUPLICATE OVERWRITE ACROSS ALL TRIPS OF VEHICLE)
+            if rec_type == "FASTAG":
                 if not target_trip:
-                    future_trips = [t for t in trips_for_v if t["start"] >= rec_date]
-                    if future_trips:
-                        future_trips.sort(key=lambda t: t["start"])
-                        target_trip = future_trips[0]
+                    summary["unmatched_records"] += 1
+                    u_key = str(veh or "UNKNOWN").strip() or "UNKNOWN"
+                    u_stat = summary["unmatched_vehicles"].setdefault(u_key, {"count": 0, "total": 0.0})
+                    u_stat["count"] += 1
+                    u_stat["total"] = round(u_stat["total"] + safe_float(rec.get("amount")), 2)
+                    continue
 
-                if not target_trip:
-                    past_trips = [t for t in trips_for_v if t["start"] <= rec_date]
-                    if past_trips:
-                        past_trips.sort(key=lambda t: t["start"], reverse=True)
-                        target_trip = past_trips[0]
-
-                if not target_trip:
-                    target_trip = trips_for_v[-1]
-
-            # 1. FASTAG TOLLS ALLOCATION
-            if rec.get("type") == "FASTAG" and target_trip:
-                fl = target_trip["fastag_list"]
-                is_duplicate = any(
-                    x.get("fingerprint") == fp or (
-                        x.get("date") == rec["date"] and 
-                        abs(float(x.get("amount", 0)) - rec["amount"]) < 0.01 and 
-                        x.get("place") == rec["place"]
-                    )
-                    for x in fl
+                old_trip, _removed = _pop_global_duplicate(
+                    trips_for_v, "fastag_list", "dirty_fastag", rec, "FASTAG"
                 )
-                if is_duplicate:
-                    summary["duplicates_skipped"] += 1
-                else:
-                    fl.append({
-                        "date": rec["date"], 
-                        "txn_time": rec.get("txn_time"),
-                        "acct_time": rec.get("acct_time"),
-                        "place": rec["place"], 
-                        "amount": rec["amount"],
-                        "balance": rec.get("balance"),
-                        "fingerprint": fp
+                target_trip["fastag_list"].append({
+                    "date": rec_date,
+                    "txn_time": rec.get("txn_time"),
+                    "acct_time": rec.get("acct_time"),
+                    "place": rec.get("place"),
+                    "amount": rec.get("amount"),
+                    "balance": rec.get("balance"),
+                    "fingerprint": fp,
+                })
+                target_trip["fastag_list"].sort(key=_chronological_sort_key)
+                target_trip["dirty_fastag"] = True
+
+                if old_trip is not None:
+                    summary["duplicates_overwritten"] += 1
+                    summary["duplicates_found"] += 1
+                    summary["overwritten_details"].append({
+                        "vehicle": target_trip["vehicle"] or clean_vehicle(veh),
+                        "type": "FASTAG",
+                        "date": rec_date,
+                        "amount": safe_float(rec.get("amount")),
+                        "place": rec.get("place"),
+                        "old_trip_id": old_trip["trip_id"],
+                        "new_trip_id": target_trip["trip_id"],
+                        "reason": "Duplicate found — old entry removed & overwritten on correct trip",
                     })
-                    fl.sort(key=lambda x: x.get("txn_time") or x.get("date", ""))
-                    target_trip["dirty_fastag"] = True
+                else:
                     summary["entries_added"] += 1
 
-            # 2. DIESEL LOGS ALLOCATION
-            elif rec.get("type") == "DIESEL" and target_trip:
-                hl = target_trip["hisaab_list"]
-                is_duplicate = any(
-                    x.get("fingerprint") == fp or (
-                        x.get("date") == rec["date"] and 
-                        x.get("category") == "Diesel" and 
-                        abs(float(x.get("amount", 0)) - rec["amount"]) < 0.01 and 
-                        abs(float(x.get("liters", 0)) - rec.get("liters", 0)) < 0.1
-                    )
-                    for x in hl
+            # 2. DIESEL LOGS ALLOCATION (GLOBAL DUPLICATE OVERWRITE ACROSS ALL TRIPS OF VEHICLE)
+            elif rec_type == "DIESEL":
+                if not target_trip:
+                    summary["unmatched_records"] += 1
+                    u_key = str(veh or "UNKNOWN").strip() or "UNKNOWN"
+                    u_stat = summary["unmatched_vehicles"].setdefault(u_key, {"count": 0, "total": 0.0})
+                    u_stat["count"] += 1
+                    u_stat["total"] = round(u_stat["total"] + safe_float(rec.get("amount")), 2)
+                    continue
+
+                old_trip, _removed = _pop_global_duplicate(
+                    trips_for_v, "hisaab_list", "dirty_hisaab", rec, "DIESEL"
                 )
-                if is_duplicate:
-                    summary["duplicates_skipped"] += 1
-                else:
-                    hl.append({
-                        "date": rec["date"], 
-                        "txn_time": rec.get("txn_time"),
-                        "category": "Diesel", 
-                        "amount": rec["amount"],
-                        "liters": rec.get("liters", 0.0), 
-                        "place": rec["place"],
-                        "reason": f"Fuel: {rec.get('liters', 0)} Ltrs at {rec['place']}",
-                        "fingerprint": fp
+                liters_val = safe_float(rec.get("liters"))
+                target_trip["hisaab_list"].append({
+                    "date": rec_date,
+                    "txn_time": rec.get("txn_time"),
+                    "category": "Diesel",
+                    "amount": rec.get("amount"),
+                    "liters": liters_val,
+                    "place": rec.get("place"),
+                    "reason": f"Fuel: {liters_val} Ltrs at {rec.get('place')}",
+                    "fingerprint": fp,
+                })
+                target_trip["hisaab_list"].sort(key=_chronological_sort_key)
+                target_trip["dirty_hisaab"] = True
+
+                if old_trip is not None:
+                    summary["duplicates_overwritten"] += 1
+                    summary["duplicates_found"] += 1
+                    summary["overwritten_details"].append({
+                        "vehicle": target_trip["vehicle"] or clean_vehicle(veh),
+                        "type": "DIESEL",
+                        "date": rec_date,
+                        "amount": safe_float(rec.get("amount")),
+                        "place": rec.get("place"),
+                        "old_trip_id": old_trip["trip_id"],
+                        "new_trip_id": target_trip["trip_id"],
+                        "reason": "Duplicate found — old entry removed & overwritten on correct trip",
                     })
-                    hl.sort(key=lambda x: x.get("txn_time") or x.get("date", ""))
-                    target_trip["dirty_hisaab"] = True
+                else:
                     summary["entries_added"] += 1
 
             # 3. EMPLOYEE / CARD EXPENSES (OMNI & I-FLEET)
-            elif rec.get("type") == "EMPLOYEE_EXPENSE":
+            elif rec_type == "EMPLOYEE_EXPENSE":
                 emp_name = rec.get("employee") or "Office Staff"
                 cat = rec.get("category") or "Miscellaneous"
                 act_type = rec.get("action_type") or "DISBURSED"
@@ -2508,57 +2650,82 @@ async def reconcile_statements(
                         INSERT INTO employee_ledger (transaction_date, employee_name, transaction_type, amount, vehicle_number, trip_id, expense_category, recipient_name, raw_notes, source_file)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                     """, (
-                        rec["date"], emp_name, act_type, rec["amount"],
+                        rec_date, emp_name, act_type, rec["amount"],
                         target_trip["vehicle"] if target_trip else rec.get("vehicle"),
                         target_trip["trip_id"] if target_trip else None,
                         cat, rec.get("place"), rec.get("raw_notes"), rec.get("source_file")
                     ))
                     summary["entries_added"] += 1
                 except Exception as ex:
+                    traceback.print_exc()
                     print("Ledger insert error:", ex)
 
                 if target_trip and act_type == "DISBURSED":
                     if cat == "Advance":
                         al = target_trip["adv_list"]
                         al.append({
-                            "date": rec["date"], 
-                            "amount": rec["amount"], 
+                            "date": rec_date,
+                            "amount": rec["amount"],
                             "source": f"Paid by {emp_name} ({rec.get('place', '')})"
                         })
-                        al.sort(key=lambda x: x.get("date", ""))
+                        al.sort(key=lambda x: str(x.get("date") or ""))
                         target_trip["dirty_adv"] = True
                     else:
                         hl = target_trip["hisaab_list"]
                         hl.append({
-                            "date": rec["date"], 
-                            "category": cat, 
+                            "date": rec_date,
+                            "category": cat,
                             "amount": rec["amount"],
-                            "liters": 0.0, 
+                            "liters": 0.0,
                             "place": rec.get("place", ""),
                             "reason": f"{rec.get('remarks', '')} (Card by {emp_name})"
                         })
-                        hl.sort(key=lambda x: x.get("date", ""))
+                        hl.sort(key=_chronological_sort_key)
                         target_trip["dirty_hisaab"] = True
             else:
                 summary["unmatched_records"] += 1
+                u_key = str(veh or "UNKNOWN").strip() or "UNKNOWN"
+                u_stat = summary["unmatched_vehicles"].setdefault(u_key, {"count": 0, "total": 0.0})
+                u_stat["count"] += 1
+                u_stat["total"] = round(u_stat["total"] + safe_float(rec.get("amount")), 2)
 
         for t_id, t_data in trip_cache.items():
             if t_data["dirty_fastag"]:
-                cursor.execute("UPDATE trip_finances SET fastag_details = %s WHERE trip_id = %s;", (json.dumps(t_data["fastag_list"]), t_id))
+                _upsert_trip_finance_field(cursor, t_id, "fastag_details", json.dumps(t_data["fastag_list"]))
             if t_data["dirty_hisaab"]:
-                cursor.execute("UPDATE trip_finances SET driver_hisaab_entries = %s WHERE trip_id = %s;", (json.dumps(t_data["hisaab_list"]), t_id))
+                _upsert_trip_finance_field(cursor, t_id, "driver_hisaab_entries", json.dumps(t_data["hisaab_list"]))
             if t_data["dirty_adv"]:
                 total_adv = sum(safe_float(a.get("amount", 0)) for a in t_data["adv_list"])
-                cursor.execute("UPDATE trip_finances SET advance_details = %s, adv_amt = %s WHERE trip_id = %s;", (json.dumps(t_data["adv_list"]), total_adv, t_id))
+                _upsert_trip_finance_field(
+                    cursor, t_id, "advance_details", json.dumps(t_data["adv_list"]),
+                    extra_cols={"adv_amt": total_adv},
+                )
+
+        summary["message"] = (
+            f"Parsed {summary['records_parsed']} row(s): "
+            f"imported {summary['entries_added']} new, "
+            f"{summary['duplicates_overwritten']} duplicate(s) overwritten"
+        )
+        if summary["unmatched_records"] > 0:
+            summary["message"] += f", {summary['unmatched_records']} unmatched"
+        if summary["parse_errors"]:
+            summary["message"] += f" ({len(summary['parse_errors'])} parse error(s))"
 
         try:
-            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", (f"{statement_type} Reconcile", f"Imported {summary['entries_added']} entries into ledger", current_user))
+            cursor.execute(
+                "INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)",
+                (f"{statement_type} Reconcile", summary["message"], current_user),
+            )
         except Exception:
-            cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Reconcile Sync", f"Imported {summary['entries_added']} entries"))
+            cursor.execute(
+                "INSERT INTO activity_logs (action, details) VALUES (%s, %s)",
+                ("Reconcile Sync", summary["message"]),
+            )
 
         conn.commit()
         return {"status": "Success", "summary": summary}
     except Exception as e:
+        traceback.print_exc()
         conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
     finally:
