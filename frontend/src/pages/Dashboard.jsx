@@ -33,6 +33,34 @@ function formatDateShort(dateStr) {
   return s;
 }
 
+/**
+ * Shared 4-case E-Way Bill / Expiry formatter (zero UTC shift):
+ * 1. Both eway_bill & expiry -> "{eway_bill} ({DD/MM/YYYY})"
+ * 2. Only expiry -> "DD/MM/YYYY"
+ * 3. Only eway_bill -> "{eway_bill}"
+ * 4. Neither / null-like -> ""
+ */
+function formatEwayBillAndExpiry(ewayBill, ewayExpiry) {
+  const cleanStr = (v) => {
+    const s = String(v ?? '').trim();
+    return (!s || ['none', 'null', 'nan', '-'].includes(s.toLowerCase())) ? '' : s;
+  };
+  const eb = cleanStr(ewayBill);
+  const expRaw = cleanStr(ewayExpiry);
+  let expDmy = '';
+  if (expRaw) {
+    const head = expRaw.slice(0, 10);
+    const isoMatch = head.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const dmyMatch = head.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+    if (isoMatch) expDmy = `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+    else if (dmyMatch) expDmy = `${dmyMatch[1]}/${dmyMatch[2]}/${dmyMatch[3]}`;
+  }
+  if (eb && expDmy) return `${eb} (${expDmy})`;
+  if (!eb && expDmy) return expDmy;
+  if (eb) return eb;
+  return '';
+}
+
 const STATEMENT_FILE_REGEX = /\.(xlsx|xls|csv|zip)$/i;
 
 function isSupportedStatementFile(file) {
@@ -2136,6 +2164,10 @@ function Dashboard() {
   const [xlsxUseLast4, setXlsxUseLast4] = useState(true);
   const [xlsxIncludeExtraCols, setXlsxIncludeExtraCols] = useState(false);
   const [xlsxAllDates, setXlsxAllDates] = useState(true);
+  const [blueXlsxHsdRate, setBlueXlsxHsdRate] = useState('99');
+  const [blueXlsxStatus, setBlueXlsxStatus] = useState('active');
+  const [blueXlsxStartDate, setBlueXlsxStartDate] = useState('');
+  const [blueXlsxEndDate, setBlueXlsxEndDate] = useState(todayISO);
 
   useEffect(() => { 
     fetchDashboardData(); 
@@ -2224,10 +2256,67 @@ function Dashboard() {
     setExportStatusText(
       exportType === 'vehicle_xlsx'
         ? "Fetching vehicle freight records & building Excel workbook..."
-        : "Fetching trip records from database..."
+        : exportType === 'blue_xlsx'
+          ? "Fetching trips & building Split Blue Finance Excel..."
+          : "Fetching trip records from database..."
     );
 
     try {
+      if (exportType === 'blue_xlsx') {
+        const repDate = blueXlsxEndDate || todayISO;
+        const params = {
+          status: blueXlsxStatus || 'active',
+          report_date: repDate,
+          hsd_rate: parseFloat(blueXlsxHsdRate) || 99,
+          include_taabi: true,
+          adv_balance: 0,
+          hsd_balance: 0,
+          a_balance: 0,
+          id_balance: 0
+        };
+        if (blueXlsxStartDate) params.start_date = blueXlsxStartDate;
+        if (blueXlsxEndDate) params.end_date = blueXlsxEndDate;
+
+        setExportProgress(55);
+        const res = await axios.get(`${API_BASE}/export/blue-finance-xlsx`, {
+          params,
+          responseType: 'blob'
+        });
+
+        setExportProgress(90);
+        setExportStatusText("Downloading Blue Finance .xlsx workbook...");
+
+        const cd = res.headers?.['content-disposition'] || '';
+        const fnameMatch = cd.match(/filename="?([^"]+)"?/i);
+        const repParts = String(repDate).split('-');
+        const repDmyTag = repParts.length === 3 ? `${repParts[2]}-${repParts[1]}-${repParts[0]}` : todayISO;
+        const statusTag = String(blueXlsxStatus || 'active').toUpperCase();
+        const dateSegment = (blueXlsxStartDate || blueXlsxEndDate)
+          ? `${blueXlsxStartDate || 'ALL'}_to_${blueXlsxEndDate || repDate}`
+          : repDmyTag;
+        const downloadName = fnameMatch?.[1] || `Blue_Finance_${statusTag}_${dateSegment}.xlsx`;
+
+        const blob = new Blob([res.data], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = downloadName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+
+        setExportProgress(100);
+        setTimeout(() => {
+          setShowExportModal(false);
+          setExportProgress(0);
+          setExportStatusText('');
+        }, 700);
+        return;
+      }
+
       if (exportType === 'vehicle_xlsx') {
         const params = {
           status: customStatus.toLowerCase(),
@@ -2421,8 +2510,16 @@ function Dashboard() {
 
       else if (exportType === 'finance_ledger') {
         filename = `Finance_Ledger_BLUE_${dateSuffix}.csv`;
-        csvData = targetTrips.map((trip, idx) => {
-          const rowNum = idx + 2;
+        const isLoadingTrip = (trip) => {
+          if (trip.actual_delivery_date) return false;
+          const startIso = trip.trip_start_date ? String(trip.trip_start_date).slice(0, 10) : '';
+          const statusUp = String(trip.tracking_status || '').toUpperCase();
+          return Boolean(startIso && startIso >= todayISO) || statusUp.includes('LOADING');
+        };
+        const runningTripsList = targetTrips.filter(t => !isLoadingTrip(t));
+        const loadingTripsList = targetTrips.filter(t => isLoadingTrip(t));
+
+        const buildBlueCsvRow = (trip, srNum, rowNum) => {
           const tData = findTaabiMatch(taabiData, trip.vehicle_number);
           const fData = findTaabiMatch(taabiFuelV3, trip.vehicle_number);
           const km = parseFloat(trip.total_km) || 0;
@@ -2452,7 +2549,7 @@ function Dashboard() {
           const finalStatus = trip.tracking_status || 'RUNNING';
 
           const rowObj = {
-            'SR': idx + 1,
+            'SR': srNum,
             'VEH': trip.vehicle_number || '-',
             'LOADING DATE': trip.trip_start_date ? String(trip.trip_start_date).slice(0, 10) : '-',
             'PARTY': trip.party_name || '-',
@@ -2475,7 +2572,8 @@ function Dashboard() {
             'HSD pending': fData.pilfregeVolume > 0 ? `THEFT: ${fData.pilfregeVolume}` : '',
             'ICICI': '',
             'idfc': '',
-            'AXIS': ''
+            'AXIS': '',
+            'EWAY BILL & DATE': formatEwayBillAndExpiry(trip.eway_bill, trip.eway_bill_expiry)
           };
 
           const cols = Object.keys(rowObj);
@@ -2498,9 +2596,37 @@ function Dashboard() {
             : '=IF(' + kmCol + rowNum + '="","",IF(' + kmCol + rowNum + '=0,0,ROUND((' + kmCol + rowNum + '/5.5)+50-' + remainingTank + ',2)))';
 
           return rowObj;
-        });
-        if (csvData.length > 0) {
-          const firstCols = Object.keys(csvData[0]);
+        };
+
+        csvData = [];
+        let sampleTemplateRow = null;
+        if (runningTripsList.length > 0) {
+          runningTripsList.forEach((trip, idx) => {
+            const rObj = buildBlueCsvRow(trip, idx + 1, csvData.length + 2);
+            if (!sampleTemplateRow) sampleTemplateRow = rObj;
+            csvData.push(rObj);
+          });
+        }
+        if (loadingTripsList.length > 0) {
+          if (runningTripsList.length > 0 && sampleTemplateRow) {
+            const blankRow = {};
+            const sectionRow = {};
+            Object.keys(sampleTemplateRow).forEach((k) => {
+              blankRow[k] = '';
+              sectionRow[k] = k === 'VEH' ? 'LOADING' : '';
+            });
+            csvData.push(blankRow);
+            csvData.push(sectionRow);
+          }
+          loadingTripsList.forEach((trip, idx) => {
+            const rObj = buildBlueCsvRow(trip, idx + 1, csvData.length + 2);
+            if (!sampleTemplateRow) sampleTemplateRow = rObj;
+            csvData.push(rObj);
+          });
+        }
+
+        if (csvData.length > 0 && sampleTemplateRow) {
+          const firstCols = Object.keys(sampleTemplateRow);
           const firstColOf = (name) => {
             const idx0 = firstCols.indexOf(name);
             return idx0 >= 0 ? colLetter(idx0) : '';
@@ -2512,7 +2638,7 @@ function Dashboard() {
             const letter = firstColOf(colName);
             if (letter) sumCols[colName] = letter;
           });
-          const totalRow = buildTotalRow(csvData[0], 'VEH', sumCols, lastDataRow);
+          const totalRow = buildTotalRow(sampleTemplateRow, 'VEH', sumCols, lastDataRow);
           const roundOffCol = firstColOf('ADV ROUND OFF');
           const advPaidCol = firstColOf('Adv paid');
           if (roundOffCol && advPaidCol && Object.prototype.hasOwnProperty.call(totalRow, 'Adv pending')) {
@@ -2550,10 +2676,7 @@ function Dashboard() {
             }
           } catch (e) {}
 
-          let ewayStr = '-';
-          if (trip.eway_bill) {
-            ewayStr = `${trip.eway_bill}${trip.eway_bill_expiry ? ` (Exp: ${String(trip.eway_bill_expiry).slice(0, 10)})` : ''}`;
-          }
+          const ewayStr = formatEwayBillAndExpiry(trip.eway_bill, trip.eway_bill_expiry);
 
           return {
             'DATE': trip.trip_start_date ? String(trip.trip_start_date).slice(0, 10) : '-',
@@ -2614,7 +2737,8 @@ function Dashboard() {
           'PARTY': trip.party_name || '-',
           'FREIGHT': parseFloat(trip.freight_amount) || 0,
           'STATUS': trip.actual_delivery_date ? 'Completed' : (trip.tracking_status || 'Ongoing'),
-          'LOCATION': trip.tracking_location || trip.source_city || '-'
+          'LOCATION': trip.tracking_location || trip.source_city || '-',
+          'EWAY BILL & DATE': formatEwayBillAndExpiry(trip.eway_bill, trip.eway_bill_expiry)
         }));
         if (csvData.length > 0) {
           csvData.push(buildTotalRow(csvData[0], 'PARTY', { 'FREIGHT': 'J' }, csvData.length + 1));
@@ -2754,13 +2878,19 @@ function Dashboard() {
   };
 
   const getPreviewData = () => {
+    if (exportType === 'blue_xlsx') {
+      return {
+        headers: ['VEH NO', 'TAG', 'DATE', 'PARTY', 'FROM', 'TO', 'M LOCATION', 'KMS COVERED', 'KMS PENDING', 'HSD IN TANK', 'HSD', 'ROUND OFF HSD', 'ADV', 'FASTAG', 'FASTAG ROUND OFF', 'PAID HSD', 'PAID ADV', 'NILL / EXCESS / DUE', 'EWAY BILL & DATE'],
+        rows: [['1438', 'A', '29/12/2026', 'GREEN SCRAPE', 'NAGPUR', 'DELHI', 'AGRA', '450', '800', '58.4', '137.05', '', '4500', '4600', '4600', '', '', '', '05/01/2027']]
+      };
+    }
     if (exportType === 'vehicle_xlsx') {
-      const baseHeaders = ['DATE', 'FROM', 'TO', 'VEHICLE NO', 'PARTY', 'OWNER NAME', 'FREIGHT', 'UNLOADING', 'HOLDING', 'GST', 'TOTAL FREIGHT', 'ADVANCE', 'ADVANCE DATE', 'TDS', '200', 'BALANCE'];
-      const baseRow = ['02/04/2026', 'VADODARA', 'DELHI', xlsxUseLast4 ? '1438' : 'RJ14GN1438', 'JAI LAXMI GOODS CONTAINER SERVICE VADODARA', 'JTA', '56,000', '', '', '', '56,000.00', '53,900', '03/04/2026+22/06/2026', '', '2,100', '-'];
+      const baseHeaders = ['DATE', 'FROM', 'TO', 'VEHICLE NO', 'PARTY', 'OWNER NAME', 'FREIGHT', 'UNLOADING', 'HOLDING', 'GST', 'TOTAL FREIGHT', 'ADVANCE', 'ADVANCE DATE', 'TDS', '200', 'BALANCE', 'EWAY BILL & DATE'];
+      const baseRow = ['02/04/2026', 'VADODARA', 'DELHI', xlsxUseLast4 ? '1438' : 'RJ14GN1438', 'JAI LAXMI GOODS CONTAINER SERVICE VADODARA', 'JTA', '56,000', '', '', '', '56,000.00', '53,900', '03/04/2026+22/06/2026', '', '2,100', '-', '05/01/2027'];
       if (xlsxIncludeExtraCols) {
         return {
-          headers: [...baseHeaders, 'POD RECEIVED DATE', 'GTA', 'L R NO.', 'EWAY BILL & DATE'],
-          rows: [[...baseRow, '-', '-', '-', '-']]
+          headers: [...baseHeaders, 'POD RECEIVED DATE', 'GTA', 'L R NO.'],
+          rows: [[...baseRow, '-', '-', '-']]
         };
       }
       return { headers: baseHeaders, rows: [baseRow] };
@@ -2773,13 +2903,19 @@ function Dashboard() {
     }
     if (exportType === 'finance_ledger') {
       return {
-        headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS'],
-        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1250', 'Hingna, Nagpur, Maharashtra', 'RUNNING', '', '4375', '4500', '0', '4500', '227.27', '227.27', '218.87', '', '', '', '', '']]
+        headers: ['SR', 'VEH', 'LOADING DATE', 'PARTY', 'FROM', 'TO', 'TOTAL KMS', 'M LOCATION', 'STATUS', 'YSD KMS', 'adv', 'ADV ROUND OFF', 'Adv paid', 'Adv pending', 'HSD', 'ALLOUN D HSD', 'HSD IN TANK', 'HSD Issued', 'HSD pending', 'ICICI', 'idfc', 'AXIS', 'EWAY BILL & DATE'],
+        rows: [['1', 'RJ14GN5013', '2026-09-04', 'GREEN SCRAPE', 'NAGPUR', 'JAHANGIRABAD', '1250', 'Hingna, Nagpur, Maharashtra', 'RUNNING', '', '4375', '4500', '0', '4500', '227.27', '227.27', '218.87', '', '', '', '', '', '05/01/2027']]
+      };
+    }
+    if (exportType === 'today') {
+      return {
+        headers: ['SR', 'VEHICLE', 'LAUNCH DATE', 'REPORTED DATE', 'UNLOAD DATE', 'DELIVERY DATE', 'FROM', 'TO', 'PARTY', 'FREIGHT', 'STATUS', 'LOCATION', 'EWAY BILL & DATE'],
+        rows: [['1', 'RJ14GN5013', '04-09-2026', '-', '-', '-', 'NAGPUR', 'DELHI', 'GREEN SCRAPE', '41000', 'Ongoing', 'NAGPUR', '05/01/2027']]
       };
     }
     return {
       headers: ['DATE', 'FROM', 'TO', 'VEHICLE NO', 'PARTY', 'OWNER NAME', 'FREIGHT', 'UNLOADING', 'HOLDING', 'GST', 'TOTAL FREIGHT', 'ADVANCE', 'ADVANCE DATE', 'TDS', '200 ', 'BALANCE', 'POD RECEIVED DATE', 'GTA', 'L R NO.', 'EWAY BILL & DATE'],
-      rows: [['2026-09-04', 'NAGPUR', 'JAHANGIRABAD', 'RJ14GN5013', 'GREEN SCRAPE', 'JTA', '41000', '2000', '0', '0', '43000.0', '0', '-', '0', '0', '43000.0', '-', '-', '-', '-']]
+      rows: [['2026-09-04', 'NAGPUR', 'JAHANGIRABAD', 'RJ14GN5013', 'GREEN SCRAPE', 'JTA', '41000', '2000', '0', '0', '43000.0', '0', '-', '0', '0', '43000.0', '-', '-', '-', '05/01/2027']]
     };
   };
 
@@ -2938,13 +3074,24 @@ function Dashboard() {
               </div>
 
               <div 
+                onClick={() => setExportType('blue_xlsx')} 
+                className={`p-3.5 rounded-xl border-2 cursor-pointer transition flex items-start gap-3 ${exportType === 'blue_xlsx' ? 'border-indigo-500 bg-indigo-50/60 shadow-sm' : 'border-gray-200 hover:bg-gray-100'}`}
+              >
+                <FileSpreadsheet className={`h-5 w-5 mt-0.5 ${exportType === 'blue_xlsx' ? 'text-indigo-600' : 'text-gray-400'}`}/>
+                <div>
+                  <div className={`font-bold text-sm ${exportType === 'blue_xlsx' ? 'text-indigo-900' : 'text-gray-700'}`}>Blue Finance Ledger (.xlsx — Split Running &amp; Loading)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">Two-section Excel sheet (Running/In-Transit + Loading + Summary Box + E-Way Dates)</div>
+                </div>
+              </div>
+
+              <div 
                 onClick={() => setExportType('finance_ledger')} 
                 className={`p-3.5 rounded-xl border-2 cursor-pointer transition flex items-start gap-3 ${exportType === 'finance_ledger' ? 'border-blue-500 bg-blue-50/60 shadow-sm' : 'border-gray-200 hover:bg-gray-100'}`}
               >
                 <Navigation className={`h-5 w-5 mt-0.5 ${exportType === 'finance_ledger' ? 'text-blue-600' : 'text-gray-400'}`}/>
                 <div>
-                  <div className={`font-bold text-sm ${exportType === 'finance_ledger' ? 'text-blue-900' : 'text-gray-700'}`}>Finance Ledger (Blue Sheet)</div>
-                  <div className="text-[11px] text-gray-500 mt-0.5">Exact 22-column fleet sheet (M Location, HSD, Wage Adv, FASTag, HSD in Tank)</div>
+                  <div className={`font-bold text-sm ${exportType === 'finance_ledger' ? 'text-blue-900' : 'text-gray-700'}`}>Finance Ledger (Blue Sheet CSV)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">Split CSV fleet sheet (Running + Loading, M Location, HSD, Wage Adv, E-Way)</div>
                 </div>
               </div>
 
@@ -3138,7 +3285,70 @@ function Dashboard() {
                       </div>
                     </div>
                   );
-                })() : exportType === 'vehicle_xlsx' ? (() => {
+                })() : exportType === 'blue_xlsx' ? (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold text-gray-700 block mb-1">Trip Status</label>
+                        <select
+                          value={blueXlsxStatus}
+                          onChange={(e) => setBlueXlsxStatus(e.target.value)}
+                          className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white"
+                        >
+                          <option value="active">Active Trips</option>
+                          <option value="completed">Completed Trips</option>
+                          <option value="all">All Trips (Active + Completed)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-gray-700 block mb-1">HSD Rate (₹/L)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={blueXlsxHsdRate}
+                          onChange={(e) => setBlueXlsxHsdRate(e.target.value)}
+                          className="w-full border p-2 rounded-lg text-xs font-bold outline-none bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-50 border p-4 rounded-xl space-y-3">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-bold text-slate-800 uppercase block">Date Range Filter</label>
+                        {(blueXlsxStartDate || blueXlsxEndDate) && (
+                          <button
+                            type="button"
+                            onClick={() => { setBlueXlsxStartDate(''); setBlueXlsxEndDate(''); }}
+                            className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">From Date</span>
+                          <input
+                            type="date"
+                            value={blueXlsxStartDate}
+                            onChange={(e) => setBlueXlsxStartDate(e.target.value)}
+                            className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none"
+                          />
+                        </div>
+                        <div>
+                          <span className="text-[10px] font-bold text-gray-500 uppercase block mb-1">To Date</span>
+                          <input
+                            type="date"
+                            value={blueXlsxEndDate}
+                            onChange={(e) => setBlueXlsxEndDate(e.target.value)}
+                            className="w-full border p-2 rounded-lg text-xs font-bold bg-white outline-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : exportType === 'vehicle_xlsx' ? (() => {
                   const vehicleMap = {};
                   [...allAssets, ...allTripsList].forEach((item) => {
                     const raw = String(item?.vehicle_number || '').trim().toUpperCase();
@@ -3201,7 +3411,7 @@ function Dashboard() {
                             onChange={(e) => setXlsxIncludeExtraCols(e.target.checked)}
                             className="h-4 w-4 rounded border-gray-300 text-orange-600 cursor-pointer"
                           />
-                          Include POD / GTA / LR / E-Way Columns
+                          Include Extra Columns (POD, GTA, LR)
                         </label>
                       </div>
 
@@ -3300,9 +3510,11 @@ function Dashboard() {
                   {exportProgress > 0 ? <Loader2 className="h-4 w-4 animate-spin"/> : <Download className="h-4 w-4"/>} 
                   {exportProgress > 0
                     ? "Exporting..."
-                    : exportType === 'vehicle_xlsx'
-                      ? "Download Vehicle Ledger (.xlsx)"
-                      : `Download ${exportType === 'morning_sheet' ? 'Morning Location Sheet' : exportType === 'detailed' ? 'Orange Sheet' : exportType === 'finance_ledger' ? 'Blue Sheet' : 'Report'} CSV`}
+                    : exportType === 'blue_xlsx'
+                      ? "Download Blue Finance (.xlsx)"
+                      : exportType === 'vehicle_xlsx'
+                        ? "Download Vehicle Ledger (.xlsx)"
+                        : `Download ${exportType === 'morning_sheet' ? 'Morning Location Sheet' : exportType === 'detailed' ? 'Orange Sheet' : exportType === 'finance_ledger' ? 'Blue Sheet' : 'Report'} CSV`}
                 </button>
               </div>
             </div>

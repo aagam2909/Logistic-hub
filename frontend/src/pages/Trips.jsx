@@ -211,6 +211,8 @@ function Trips() {
       await axios.post(`${API_BASE}/trips`, { 
         ...tripData, 
         trip_start_date: tripData.trip_start_date || new Date().toISOString().slice(0, 10), 
+        eway_bill: tripData.eway_bill || '',
+        eway_bill_expiry: tripData.eway_bill_expiry || null,
         reported_date: tripData.reported_date || null,
         unloading_date: tripData.unloading_date || null,
         freight_amount: parseFloat(tripData.freight_amount) || 0, 
@@ -228,7 +230,11 @@ function Trips() {
 
   const handleUpdateTrip = async () => {
     try { 
-      await axios.put(`${API_BASE}/trips/${editModal.tripData.trip_id}`, editModal.tripData); 
+      await axios.put(`${API_BASE}/trips/${editModal.tripData.trip_id}`, {
+        ...editModal.tripData,
+        eway_bill: editModal.tripData.eway_bill ?? '',
+        eway_bill_expiry: editModal.tripData.eway_bill_expiry || null,
+      }); 
       alert("Trip Updated!"); 
       setEditModal({ isOpen: false, tripData: null }); 
       fetchTrips(); 
@@ -831,7 +837,7 @@ function Trips() {
                     <td className="p-4">
                       <div className="flex flex-col gap-1.5 min-w-[150px]">
                           <div className="flex gap-1.5">
-                              <button onClick={() => setEditModal({isOpen: true, tripData: trip})} className="flex-1 bg-white text-slate-700 px-2.5 py-1.5 rounded-lg font-semibold hover:bg-gray-50 shadow-sm text-xs transition flex items-center justify-center gap-1 border border-gray-200 cursor-pointer"><Edit className="h-3 w-3"/> Edit</button>
+                              <button onClick={() => setEditModal({isOpen: true, tripData: { ...trip, eway_bill: trip.eway_bill || '', eway_bill_expiry: trip.eway_bill_expiry ? String(trip.eway_bill_expiry).slice(0, 10) : '' }})} className="flex-1 bg-white text-slate-700 px-2.5 py-1.5 rounded-lg font-semibold hover:bg-gray-50 shadow-sm text-xs transition flex items-center justify-center gap-1 border border-gray-200 cursor-pointer"><Edit className="h-3 w-3"/> Edit</button>
                               <button onClick={() => handleForceDelete(trip.trip_id, trip.tracking_number)} className="bg-rose-50 text-rose-600 px-2.5 py-1.5 rounded-lg font-semibold hover:bg-rose-100 shadow-sm text-xs transition flex items-center justify-center border border-rose-200 cursor-pointer" title="Force Delete Trip"><Trash2 className="h-3 w-3"/></button>
                           </div>
                           <button onClick={() => openTrackingModal(trip)} className="bg-blue-50 border border-blue-200 text-blue-800 px-2.5 py-1.5 rounded-lg font-bold hover:bg-blue-100 shadow-sm text-xs transition flex items-center justify-center gap-1 cursor-pointer">
@@ -1323,7 +1329,8 @@ function Trips() {
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Owner Name</label><input className="w-full border p-2.5 rounded-lg text-sm uppercase" value={editModal.tripData.owner_name || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, owner_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">GTA Name</label><input className="w-full border p-2.5 rounded-lg text-sm uppercase" value={editModal.tripData.gta_name || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, gta_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">LR / Bilty No</label><input className="w-full border p-2.5 rounded-lg text-sm uppercase" value={editModal.tripData.lr_no || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, lr_no: e.target.value}})} /></div>
-                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">E-Way Bill Expiry Date</label><input type="date" className="w-full border p-2.5 rounded-lg text-sm bg-white text-gray-700 outline-none focus:ring-2 focus:ring-blue-100" value={editModal.tripData.eway_bill_expiry || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, eway_bill_expiry: e.target.value}})}/></div>
+                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">E-Way Bill No.</label><input className="w-full border p-2.5 rounded-lg text-sm uppercase" value={editModal.tripData.eway_bill || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, eway_bill: e.target.value}})}/></div>
+                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">E-Way Bill Expiry Date</label><input type="date" className="w-full border p-2.5 rounded-lg text-sm bg-white text-gray-700 outline-none focus:ring-2 focus:ring-blue-100" value={editModal.tripData.eway_bill_expiry ? String(editModal.tripData.eway_bill_expiry).slice(0, 10) : ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, eway_bill_expiry: e.target.value}})}/></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Estimated Route KM</label><input type="number" className="w-full border p-2.5 rounded-lg text-sm" value={editModal.tripData.total_km || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, total_km: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Rough Freight (₹)</label><input type="number" className="w-full border p-2.5 rounded-lg text-sm" value={editModal.tripData.freight_amount || ''} onChange={e => setEditModal({isOpen: true, tripData: {...editModal.tripData, freight_amount: e.target.value}})} /></div>
             </div>

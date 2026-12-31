@@ -317,7 +317,11 @@ function TripHistory() {
   const handleUpdateLockedEdit = async () => {
     if (!window.confirm("⚠️ WARNING: This is a ONE-TIME edit. Once saved, this trip will be permanently locked. Are you absolutely sure?")) return;
     try {
-      await axios.put(`${API_BASE}/trips/${editLogisticsModal.tripData.trip_id}/locked-edit`, editLogisticsModal.tripData);
+      await axios.put(`${API_BASE}/trips/${editLogisticsModal.tripData.trip_id}/locked-edit`, {
+        ...editLogisticsModal.tripData,
+        eway_bill: editLogisticsModal.tripData.eway_bill ?? '',
+        eway_bill_expiry: editLogisticsModal.tripData.eway_bill_expiry || null,
+      });
       alert("Trip Info Updated and Permanently Locked! 🔒");
       setEditLogisticsModal({ isOpen: false, tripData: null });
       fetchHistory();
@@ -470,7 +474,7 @@ function TripHistory() {
                            {trip.is_locked ? (
                                <button disabled className="text-gray-300 cursor-not-allowed" title="Trip is Permanently Locked"><Lock className="h-3.5 w-3.5" /></button>
                            ) : (
-                               <button onClick={() => setEditLogisticsModal({isOpen: true, tripData: { ...trip, unloading_date: trip.unloading_date || trip.finance_unloading_date || '' }})} className="text-amber-500 hover:text-amber-700 transition" title="One-Time Final Edit"><FileSignature className="h-3.5 w-3.5" /></button>
+                               <button onClick={() => setEditLogisticsModal({isOpen: true, tripData: { ...trip, eway_bill: trip.eway_bill || '', eway_bill_expiry: trip.eway_bill_expiry ? String(trip.eway_bill_expiry).slice(0, 10) : '', unloading_date: trip.unloading_date || trip.finance_unloading_date || '' }})} className="text-amber-500 hover:text-amber-700 transition" title="One-Time Final Edit"><FileSignature className="h-3.5 w-3.5" /></button>
                            )}
                         </div>
                         <div className="text-xs text-gray-400 mt-0.5">LR: {trip.lr_no || 'N/A'}</div>
@@ -953,6 +957,7 @@ function TripHistory() {
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">GTA Name</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.gta_name || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, gta_name: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">LR / Bilty No</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.lr_no || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, lr_no: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">E-Way Bill</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.eway_bill || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, eway_bill: e.target.value}})} /></div>
+                <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">E-Way Bill Expiry Date</label><input type="date" className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.eway_bill_expiry ? String(editLogisticsModal.tripData.eway_bill_expiry).slice(0, 10) : ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, eway_bill_expiry: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Estimated Route KM</label><input type="number" className="w-full border border-blue-300 p-2.5 rounded-lg text-sm bg-blue-50 font-bold" value={editLogisticsModal.tripData.total_km || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, total_km: e.target.value}})} /></div>
                 <div className="space-y-1"><label className="text-xs font-semibold text-gray-600">Rough Freight (₹) Kabir</label><input type="number" className="w-full border border-emerald-300 p-2.5 rounded-lg text-sm bg-emerald-50 font-bold" value={editLogisticsModal.tripData.freight_amount || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, freight_amount: e.target.value}})} /></div>
                 <div className="space-y-1 md:col-span-3"><label className="text-xs font-semibold text-gray-600">L/W Details</label><input className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white" value={editLogisticsModal.tripData.lw || ''} onChange={e => setEditLogisticsModal({isOpen: true, tripData: {...editLogisticsModal.tripData, lw: e.target.value}})} /></div>

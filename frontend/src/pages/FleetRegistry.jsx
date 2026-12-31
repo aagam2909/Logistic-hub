@@ -95,7 +95,8 @@ function FleetRegistry() {
     mileage: '5.5',
     per_km_rate: '4.5',
     fixed_salary: '0',
-    current_status: 'Available'
+    current_status: 'Available',
+    fastag_tag: ''
   });
 
   const fetchAssets = async () => {
@@ -129,7 +130,7 @@ function FleetRegistry() {
   const resetTruckForm = () => {
     setEditingAsset(null);
     setShowForm(false);
-    setFormData({ vehicle_number: '', driver_name: '', compensation_type: 'KM_4_5', mileage: '5.5', per_km_rate: '4.5', fixed_salary: '0', current_status: 'Available' });
+    setFormData({ vehicle_number: '', driver_name: '', compensation_type: 'KM_4_5', mileage: '5.5', per_km_rate: '4.5', fixed_salary: '0', current_status: 'Available', fastag_tag: '' });
   };
 
   const handleCompTypeChange = (newType) => {
@@ -170,6 +171,7 @@ function FleetRegistry() {
           per_km_rate: finalRate,
           fixed_salary: finalSalary,
           current_status: formData.current_status,
+          fastag_tag: formData.fastag_tag || '',
         });
         alert("Truck updated successfully!");
       } else {
@@ -180,6 +182,7 @@ function FleetRegistry() {
         data.append("mileage", finalMileage);
         data.append("per_km_rate", finalRate);
         data.append("fixed_salary", finalSalary);
+        data.append("fastag_tag", formData.fastag_tag || '');
         await axios.post(`${API_BASE}/assets`, data);
         alert("Truck added successfully!");
       }
@@ -202,6 +205,7 @@ function FleetRegistry() {
       per_km_rate: mappedType === 'KM_4_5' ? '4.5' : mappedType === 'KM_22_25' ? '22.25' : mappedType === 'SALARY' ? '0' : String(asset.per_km_rate ?? ''),
       fixed_salary: (mappedType === 'KM_4_5' || mappedType === 'KM_22_25') ? '0' : String(asset.fixed_salary ?? ''),
       current_status: asset.current_status || 'Available',
+      fastag_tag: asset.fastag_tag || '',
     });
     setShowForm(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -342,7 +346,7 @@ function FleetRegistry() {
                   </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                   <div>
                       <label className="block text-xs font-bold text-gray-600 mb-1">Vehicle Number *</label>
                       <input 
@@ -384,6 +388,19 @@ function FleetRegistry() {
                         <option value="In-Transit" />
                         <option value="Maintenance" />
                       </datalist>
+                  </div>
+
+                  <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-1">FASTag Pool Tag</label>
+                      <select
+                        className="w-full border p-2.5 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100 font-semibold text-slate-700"
+                        value={formData.fastag_tag}
+                        onChange={e => setFormData({...formData, fastag_tag: e.target.value})}
+                      >
+                        <option value="">Not Set</option>
+                        <option value="A">A (Pool A)</option>
+                        <option value="ID">ID (IDFC)</option>
+                      </select>
                   </div>
               </div>
 
@@ -568,6 +585,11 @@ function FleetRegistry() {
                       >
                          {asset.vehicle_number}
                       </button>
+                      {asset.fastag_tag && (
+                        <span className="ml-2 text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          TAG: {asset.fastag_tag}
+                        </span>
+                      )}
                   </td>
                   <td className="p-4 text-gray-700 font-medium uppercase">{asset.driver_name || <span className="text-gray-400 italic normal-case">Unassigned</span>}</td>
                   <td className="p-4">
