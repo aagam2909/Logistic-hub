@@ -868,7 +868,7 @@ def _parse_omni_excel(file_bytes: bytes, filename: str):
                 "remarks": reason,
                 "raw_notes": notes or (recipient or reason),
                 "fingerprint": fp,
-                "source_file": filename or "OMNI",
+                "source_file": "OMNI",
             })
     return records
 
@@ -905,7 +905,7 @@ def _parse_ifleet_excel(file_bytes: bytes, filename: str):
                 "remarks": reason or "Card Money Added",
                 "raw_notes": combined,
                 "fingerprint": fp,
-                "source_file": filename or "I_FLEET",
+                "source_file": "I_FLEET",
             })
         elif credit is not None and credit >= 0:
             fp = t_id if t_id else make_fingerprint(employee, d_val, credit, "RETURNED")
@@ -924,7 +924,7 @@ def _parse_ifleet_excel(file_bytes: bytes, filename: str):
                 "remarks": reason or "Advance Returned",
                 "raw_notes": combined,
                 "fingerprint": fp,
-                "source_file": filename or "I_FLEET",
+                "source_file": "I_FLEET",
             })
     return records
 

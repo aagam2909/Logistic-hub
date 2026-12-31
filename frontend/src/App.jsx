@@ -65,11 +65,17 @@ function App() {
     }
     setAuthChecked(true);
 
-    axios.get(`${API_BASE}/drivers/expiring-licenses`)
-      .then(res => {
-        if (Array.isArray(res.data)) setExpiringCount(res.data.length);
-      })
-      .catch(() => {});
+    const fetchExpiringCount = () => {
+      axios.get(`${API_BASE}/drivers/expiring-licenses`)
+        .then(res => {
+          if (Array.isArray(res.data)) setExpiringCount(res.data.length);
+        })
+        .catch(() => {});
+    };
+
+    fetchExpiringCount();
+    window.addEventListener('jfc-drivers-updated', fetchExpiringCount);
+    return () => window.removeEventListener('jfc-drivers-updated', fetchExpiringCount);
   }, []);
 
   const handleLogin = (username) => {

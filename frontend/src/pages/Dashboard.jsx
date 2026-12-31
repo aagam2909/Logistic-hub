@@ -687,8 +687,105 @@ function parseEntryTimestamp(dateTimeStr, fallbackDateStr) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-// --- RUNNING SHEET RECEIPT MODAL (SINGLE OR MULTI-TRIP COMBINED) ---
-function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
+const OMNI_IFLEET_SOURCE_REGEX = /omni|i_fleet|i-fleet|ifleet|\(card\s+by\s+/i;
+
+function isOmniOrIFleetEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const text = `${entry.source_file || ''} ${entry.source || ''} ${entry.reason || ''}`;
+  return OMNI_IFLEET_SOURCE_REGEX.test(text);
+}
+
+function detectCardSourceBadge(entry) {
+  const text = `${entry?.source_file || ''} ${entry?.source || ''} ${entry?.reason || ''}`.toUpperCase();
+  if (text.includes('I_FLEET') || text.includes('I-FLEET') || text.includes('IFLEET')) return 'I-FLEET';
+  return 'OMNI';
+}
+
+function isDriverAdvanceHisaabEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (isOmniOrIFleetEntry(entry)) return false;
+  const cat = String(entry.category || '').trim().toLowerCase();
+  if (cat === 'driver advance' || cat === 'advance' || cat === 'driver_advance') return true;
+  if (cat === 'miscellaneous') {
+    const text = `${entry.reason || ''} ${entry.place || ''}`.trim();
+    return DRIVER_ADV_TEXT_REGEX.test(text);
+  }
+  return false;
+}
+
+function formatRunningSheetDate(dateStr) {
+  if (!dateStr) return '-';
+  const s = String(dateStr).trim();
+  const dmyMatch = s.match(/^(\d{2})[-/](\d{2})[-/](\d{4})/);
+  if (dmyMatch) return `${dmyMatch[1]}-${dmyMatch[2]}-${dmyMatch[3]}`;
+  return formatDate(s);
+}
+
+function resolveDefaultRunningSheetType(trip, assetFallback) {
+  const ct = String(trip?.compensation_type || assetFallback?.compensation_type || '').trim();
+  if (ct === 'KM_22_25') return 'TYPE_2';
+  if (ct === 'SALARY' || ct === 'Salary Based') return 'TYPE_3';
+  if (ct === 'CUSTOM') {
+    const rate = parseFloat(trip?.per_km_rate ?? assetFallback?.per_km_rate ?? 0);
+    const mile = parseFloat(trip?.mileage ?? assetFallback?.mileage ?? 0);
+    const sal = parseFloat(trip?.fixed_salary ?? assetFallback?.fixed_salary ?? 0);
+    if (sal > 0 && rate <= 0) return 'TYPE_3';
+    if (Math.abs(rate - 22.25) < 0.01 && mile === 0) return 'TYPE_2';
+  }
+  return 'TYPE_1';
+}
+
+function computeSpanDaysInclusive(startStr, endStr) {
+  if (!startStr || !endStr) return 1;
+  const sMs = parseEntryTimestamp(startStr);
+  const eMs = parseEntryTimestamp(endStr);
+  if (!sMs || !eMs || eMs < sMs) return 1;
+  return Math.max(1, Math.round((eMs - sMs) / (1000 * 60 * 60 * 24)) + 1);
+}
+
+const OTHERS_MISC_FIELDS = [
+  { key: 'da', label: 'Driver Allowance (DA)' },
+  { key: 'loading', label: 'Loading (L)' },
+  { key: 'unloading', label: 'Unloading (UL)' },
+  { key: 'billing', label: 'Billing' },
+  { key: 'border', label: 'Border' },
+  { key: 'airGrease', label: 'Air / Grease' },
+  { key: 'others', label: 'Others' },
+];
+
+const EMPTY_OTHERS_MISC = {
+  da: '0',
+  loading: '0',
+  unloading: '0',
+  billing: '0',
+  border: '0',
+  airGrease: '0',
+  others: '0',
+};
+
+function extractInitialOthersMisc(entries) {
+  const sums = { da: 0, loading: 0, unloading: 0, billing: 0, border: 0, airGrease: 0, others: 0 };
+  for (const e of entries || []) {
+    const amt = parseFloat(e?.amount || 0);
+    if (!amt) continue;
+    const text = `${e.category || ''} ${e.place || ''} ${e.reason || ''}`.toLowerCase();
+    if (/\bda\b|driver\s*allowance|food|bhatta/.test(text)) sums.da += amt;
+    else if (/unloading|\bul\b/.test(text)) sums.unloading += amt;
+    else if (/loading/.test(text)) sums.loading += amt;
+    else if (/billing|\bbill\b/.test(text)) sums.billing += amt;
+    else if (/border/.test(text)) sums.border += amt;
+    else if (/air|grease|tyre|tire|puncture/.test(text)) sums.airGrease += amt;
+    else sums.others += amt;
+  }
+  const out = {};
+  for (const k of Object.keys(sums)) {
+    out[k] = sums[k] ? String(parseFloat(sums[k].toFixed(2))) : '0';
+  }
+  return out;
+}
+
+// --- RUNNING SHEET RECEIPT MODAL (3-TYPE MULTI-PAGE REGISTER FORMAT) ---
+function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips, assetFallback }) {
   const receiptRef = useRef(null);
 
   const inputTrips = Array.isArray(selectedTrips) && selectedTrips.length > 0
@@ -698,6 +795,20 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   const [loading, setLoading] = useState(false);
   const [fullTrips, setFullTrips] = useState([]);
   const [showAllTolls, setShowAllTolls] = useState(false);
+  const [sheetTypeOverride, setSheetTypeOverride] = useState(null);
+  const [manualKmInput, setManualKmInput] = useState('');
+  const [dieselRateOverride, setDieselRateOverride] = useState('');
+  const [driverFuelRateInput, setDriverFuelRateInput] = useState('99');
+  const [othersMisc, setOthersMisc] = useState(EMPTY_OTHERS_MISC);
+
+  // Type 3 manual entry controls
+  const [salaryMonthlyInput, setSalaryMonthlyInput] = useState('');
+  const [salaryTripDaysInput, setSalaryTripDaysInput] = useState('');
+  const [salaryDirectOverride, setSalaryDirectOverride] = useState('');
+  const [salaryDaInput, setSalaryDaInput] = useState('0');
+  const [salaryFixExpInput, setSalaryFixExpInput] = useState('0');
+  const [openingTankInput, setOpeningTankInput] = useState('0');
+  const [closingTankInput, setClosingTankInput] = useState('0');
 
   const firstVehicle = (inputTrips[0]?.vehicle_number || '').toUpperCase().trim();
   const isMultiInput = inputTrips.length > 1;
@@ -713,6 +824,14 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
     if (isOpen && inputTrips.length > 0) {
       setLoading(true);
       setShowAllTolls(false);
+      setSheetTypeOverride(null);
+      setDieselRateOverride('');
+      setDriverFuelRateInput('99');
+      setSalaryDirectOverride('');
+      setSalaryDaInput('0');
+      setSalaryFixExpInput('0');
+      const initSumKm = inputTrips.reduce((s, t) => s + parseFloat(t?.total_km || 0), 0);
+      setManualKmInput(String(initSumKm));
       Promise.all(
         inputTrips.map(t =>
           t?.trip_id
@@ -720,10 +839,41 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
             : Promise.resolve(t)
         )
       )
-        .then(results => setFullTrips(results))
+        .then(results => {
+          setFullTrips(results);
+          const p0 = results[0] || inputTrips[0] || {};
+          const resolvedSumKm = results.reduce((s, t) => s + parseFloat(t?.total_km || 0), 0);
+          setManualKmInput(String(resolvedSumKm));
+
+          const salInit = parseFloat(p0.fixed_salary ?? assetFallback?.fixed_salary ?? 0);
+          setSalaryMonthlyInput(salInit > 0 ? String(salInit) : '');
+
+          const sDates = results.map(t => t.trip_start_date).filter(Boolean).sort();
+          const eDates = results.map(t => t.actual_delivery_date || t.unloading_date || t.finance_unloading_date || t.trip_start_date).filter(Boolean).sort();
+          const daysInit = computeSpanDaysInclusive(sDates[0] || p0.trip_start_date, eDates[eDates.length - 1] || p0.actual_delivery_date || p0.unloading_date);
+          setSalaryTripDaysInput(String(daysInit));
+
+          const openT = results.reduce((s, t) => s + parseFloat(t.diesel_opening_tank || 0), 0);
+          const closeT = results.reduce((s, t) => s + parseFloat(t.diesel_closing_tank || 0), 0);
+          setOpeningTankInput(String(openT));
+          setClosingTankInput(String(closeT));
+
+          const nonAdvMisc = results.flatMap(t => {
+            const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
+            return hisaab.filter(x => {
+              if (!x || typeof x !== 'object') return false;
+              if (String(x.category || '').trim().toLowerCase() === 'diesel') return false;
+              if (isOmniOrIFleetEntry(x)) return false;
+              if (isDriverAdvanceHisaabEntry(x)) return false;
+              return parseFloat(x.amount || 0) !== 0;
+            });
+          });
+          setOthersMisc(extractInitialOthersMisc(nonAdvMisc));
+        })
         .finally(() => setLoading(false));
     } else {
       setFullTrips([]);
+      setOthersMisc(EMPTY_OTHERS_MISC);
     }
   }, [isOpen, tripIdsKey]);
 
@@ -733,11 +883,14 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   const isMultiTrip = tripsList.length > 1;
   const primaryTrip = tripsList[0];
 
+  const defaultSheetType = resolveDefaultRunningSheetType(primaryTrip, assetFallback);
+  const activeType = sheetTypeOverride || defaultSheetType;
+
   const vehicleNo = (primaryTrip.vehicle_number || '').toUpperCase().trim();
   const currentOwner = (primaryTrip.owner_name || '').toUpperCase();
   const companyName = currentOwner === 'JFC' ? "JAIN FREIGHT CARRIER" : "JAIPUR TRANSPORT AGENCY";
 
-  const uniqueDrivers = [...new Set(tripsList.map(t => (t.driver_name || '').trim()).filter(Boolean))];
+  const uniqueDrivers = [...new Set(tripsList.map(t => (t.driver_name || assetFallback?.driver_name || '').trim()).filter(Boolean))];
   const driverDisplay = uniqueDrivers.length > 0 ? uniqueDrivers.join(', ') : 'N/A';
 
   const startDates = tripsList.map(t => t.trip_start_date).filter(Boolean).sort();
@@ -745,16 +898,10 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   const earliestStart = startDates[0] || primaryTrip.trip_start_date;
   const latestEnd = endDates[endDates.length - 1] || primaryTrip.actual_delivery_date || primaryTrip.unloading_date;
 
-  const km = tripsList.reduce((sum, t) => sum + parseFloat(t.total_km || 0), 0);
-
-  const routesSummary = tripsList.map((t, idx) => ({
-    index: idx + 1,
-    trip_id: t.trip_id,
-    tracking_number: t.tracking_number || `Trip #${t.trip_id}`,
-    route: `${t.source_city || '-'} → ${t.destination_city || '-'}`,
-    km: parseFloat(t.total_km || 0),
-    date: formatDate(t.trip_start_date)
-  }));
+  const summedTripKm = tripsList.reduce((sum, t) => sum + parseFloat(t.total_km || 0), 0);
+  const parsedManualKm = parseFloat(manualKmInput);
+  const finalKm = manualKmInput !== '' && !Number.isNaN(parsedManualKm) && parsedManualKm >= 0 ? parsedManualKm : summedTripKm;
+  const isKmEdited = Math.abs(finalKm - summedTripKm) > 0.01;
 
   const sortChronologically = (a, b) => {
     const msA = parseEntryTimestamp(a.txn_time || a.date || a.acct_time, a._fallbackDate);
@@ -763,28 +910,105 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
     return String(a.txn_time || a.date || '').localeCompare(String(b.txn_time || b.date || ''));
   };
 
-  // Merge & sort HSD (Diesel) entries
+  // HSD (Diesel) from driver_hisaab_entries where category === 'Diesel'
   const dieselEntries = tripsList.flatMap(t => {
     const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
     return hisaab
-      .filter(x => x.category === 'Diesel')
+      .filter(x => String(x?.category || '').trim().toLowerCase() === 'diesel')
       .map(x => ({
         ...x,
         _tripRef: t.tracking_number || `#${t.trip_id}`,
-        _routeRef: `${t.source_city || '-'} → ${t.destination_city || '-'}`,
         _fallbackDate: t.trip_start_date
       }));
   }).sort(sortChronologically);
 
-  const totalHsdFilledLiters = dieselEntries.reduce((s, d) => s + parseFloat(d.liters || 0), 0);
-  const totalHsdFilledCost = dieselEntries.reduce((s, d) => s + parseFloat(d.amount || 0), 0);
-  const hsdOpeningTank = tripsList.reduce((s, t) => s + parseFloat(t.diesel_opening_tank || 0), 0);
-  const hsdClosingTank = tripsList.reduce((s, t) => s + parseFloat(t.diesel_closing_tank || 0), 0);
-  const netHsdConsumedLiters = Math.max(0, (hsdOpeningTank + totalHsdFilledLiters) - hsdClosingTank);
-  const avgDieselRate = totalHsdFilledLiters > 0 ? (totalHsdFilledCost / totalHsdFilledLiters) : 90.0;
-  const netHsdConsumedCost = parseFloat((netHsdConsumedLiters * avgDieselRate).toFixed(2));
+  const totalHsdL = dieselEntries.reduce((s, d) => s + parseFloat(d.liters || 0), 0);
+  const totalHsdPumpAmt = dieselEntries.reduce((s, d) => s + parseFloat(d.amount || 0), 0);
 
-  // Merge & sort FASTag Toll entries (both MANUAL_LUMPSUM and Excel toll logs)
+  // UNIFIED ADV LIST: ALL Omni Card / I-Fleet disbursed rows + ALL Driver Advance rows (deduped, strictly NO party advance_details)
+  const unifiedAdvances = tripsList.flatMap(t => {
+    const tripRef = t.tracking_number || `#${t.trip_id}`;
+    const collected = [];
+    const seenLedgerCounts = new Map();
+
+    // 1. Primary source: employee_ledger OMNI / I_FLEET disbursed rows
+    const cardAdvRows = Array.isArray(t.card_advances) ? t.card_advances : [];
+    for (const row of cardAdvRows) {
+      const amt = parseFloat(row.amount || 0);
+      if (amt <= 0) continue;
+      const dateStr = String(row.transaction_date || row.date || t.trip_start_date || '').slice(0, 10);
+      const countKey = `${dateStr}__${amt.toFixed(2)}`;
+      seenLedgerCounts.set(countKey, (seenLedgerCounts.get(countKey) || 0) + 1);
+      collected.push({
+        date: dateStr,
+        amount: amt,
+        sourceType: `${detectCardSourceBadge(row)} Card`,
+        notes: [row.expense_category, row.recipient_name, row.raw_notes].filter(Boolean).join(' - '),
+        _tripRef: tripRef,
+        _fallbackDate: t.trip_start_date
+      });
+    }
+
+    // 2. Hisaab rows: Omni/I-Fleet tagged (not duplicate of card_advances) OR Driver Advance / ADV.
+    const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
+    for (const x of hisaab) {
+      if (!x || typeof x !== 'object') continue;
+      if (String(x.category || '').trim().toLowerCase() === 'diesel') continue;
+
+      const isOmni = isOmniOrIFleetEntry(x);
+      const isDrvAdv = isDriverAdvanceHisaabEntry(x);
+      if (!isOmni && !isDrvAdv) continue;
+
+      const amt = parseFloat(x.amount || 0);
+      if (amt <= 0) continue;
+      const dateStr = String(x.date || t.trip_start_date || '').slice(0, 10);
+
+      if (isOmni) {
+        const countKey = `${dateStr}__${amt.toFixed(2)}`;
+        const remainingSeen = seenLedgerCounts.get(countKey) || 0;
+        if (remainingSeen > 0) {
+          seenLedgerCounts.set(countKey, remainingSeen - 1);
+          continue;
+        }
+      }
+
+      collected.push({
+        date: dateStr,
+        amount: amt,
+        sourceType: isOmni ? `${detectCardSourceBadge(x)} Card` : (x.category || 'Driver Advance'),
+        notes: [x.place, x.reason].filter(Boolean).join(' - '),
+        _tripRef: tripRef,
+        _fallbackDate: t.trip_start_date
+      });
+    }
+
+    return collected;
+  }).sort(sortChronologically);
+
+  const totalAdvPaid = unifiedAdvances.reduce((s, a) => s + parseFloat(a.amount || 0), 0);
+
+  // Non-Diesel, non-ADV road expenses (Repair, Bhatta, Loading/Unloading, Misc notes, etc.)
+  const otherRoadExpenses = tripsList.flatMap(t => {
+    const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
+    return hisaab
+      .filter(x => {
+        if (!x || typeof x !== 'object') return false;
+        const catLow = String(x.category || '').trim().toLowerCase();
+        if (catLow === 'diesel') return false;
+        if (isOmniOrIFleetEntry(x)) return false;
+        if (isDriverAdvanceHisaabEntry(x)) return false;
+        return parseFloat(x.amount || 0) !== 0;
+      })
+      .map(x => ({
+        ...x,
+        _tripRef: t.tracking_number || `#${t.trip_id}`,
+        _fallbackDate: t.trip_start_date
+      }));
+  }).sort(sortChronologically);
+
+  const totalOtherRoadExp = otherRoadExpenses.reduce((s, e) => s + parseFloat(e.amount || 0), 0);
+
+  // FASTag Toll entries (no Closing Wallet Balance shown on Page 1)
   const sortedFastagDetails = tripsList.flatMap(t => {
     const ft = parseJsonArraySafe(t.fastag_details);
     return ft.map(f => ({
@@ -795,362 +1019,722 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
   }).sort(sortChronologically);
 
   const totalActualFastag = sortedFastagDetails.reduce((s, f) => s + parseFloat(f.amount || 0), 0);
-  const walletEntries = sortedFastagDetails.filter(f => f.balance !== undefined && f.balance !== null && f.balance !== '');
-  const latestWalletBalance = walletEntries.length > 0 ? parseFloat(walletEntries[walletEntries.length - 1].balance) : null;
 
-  // Merge & sort Road Cash Advances
-  const roadCashList = tripsList.flatMap(t => {
-    const advArr = parseJsonArraySafe(t.advance_details).filter(a => parseFloat(a.amount || 0) > 0);
-    if (advArr.length > 0) {
-      return advArr.map(a => ({
-        ...a,
-        _tripRef: t.tracking_number || `#${t.trip_id}`,
-        _fallbackDate: t.trip_start_date
-      }));
-    }
-    const fallbackAdv = parseFloat(t.adv_amt || 0);
-    if (fallbackAdv > 0) {
-      return [{
-        date: t.trip_start_date,
-        source: 'Trip Cash Advance',
-        amount: fallbackAdv,
-        _tripRef: t.tracking_number || `#${t.trip_id}`,
-        _fallbackDate: t.trip_start_date
-      }];
-    }
-    return [];
-  }).sort(sortChronologically);
+  // --- PER-TYPE CALCULATIONS (ALL LIVE FROM finalKm) ---
+  // TYPE 1: Car (₹4.5/km • 5.5 km/L) — deducts ALL ADV rows (totalAdvPaid)
+  const type1WageTotal = finalKm * 4.5;
+  const type1EstAdv = finalKm * 3.5;
+  const type1EstRem = finalKm * 1.0;
+  const type1AllowedHsdL = finalKm / 5.5;
+  const type1SavedL = type1AllowedHsdL - totalHsdL;
+  const computedAvgFuelRate = totalHsdL > 0 ? (totalHsdPumpAmt / totalHsdL) : 0;
+  const effectiveDieselRate = dieselRateOverride !== '' ? (parseFloat(dieselRateOverride) || 0) : computedAvgFuelRate;
+  const type1MileageBonus = effectiveDieselRate > 0 ? parseFloat((type1SavedL * effectiveDieselRate).toFixed(2)) : 0;
+  const type1TotalEarned = parseFloat((type1WageTotal + type1MileageBonus).toFixed(2));
+  const type1Net = parseFloat((type1TotalEarned - totalAdvPaid).toFixed(2));
 
-  const totalRoadCashGiven = roadCashList.reduce((s, a) => s + parseFloat(a.amount || 0), 0);
+  // TYPE 2: Truck (₹22.25/km • No Mileage) — uses driverFuelRate (default ₹99/L) + editable Others (Misc.)
+  const driverFuelRate = driverFuelRateInput === '' ? 0 : (parseFloat(driverFuelRateInput) ?? 99);
+  const type2DriverFuelAmt = parseFloat((totalHsdL * driverFuelRate).toFixed(2));
+  const type2OthersTotal = parseFloat(
+    OTHERS_MISC_FIELDS.reduce((sum, f) => sum + (parseFloat(othersMisc[f.key]) || 0), 0).toFixed(2)
+  );
+  const type2Gross = parseFloat((finalKm * 22.25).toFixed(2));
+  // Others sign: +type2OthersTotal deducts Others from grossValue; change to -type2OthersTotal here to reimburse instead.
+  const type2Expenses = parseFloat((type2DriverFuelAmt + totalActualFastag + totalAdvPaid + type2OthersTotal).toFixed(2));
+  const type2Net = parseFloat((type2Gross - type2Expenses).toFixed(2));
 
-  // Merge & sort Other Road Expenses (non-Diesel driver_hisaab_entries)
-  const otherExpenses = tripsList.flatMap(t => {
-    const hisaab = parseJsonArraySafe(t.driver_hisaab_entries);
-    return hisaab
-      .filter(x => x.category !== 'Diesel')
-      .map(x => ({
-        ...x,
-        _tripRef: t.tracking_number || `#${t.trip_id}`,
-        _fallbackDate: t.trip_start_date
-      }));
-  }).sort(sortChronologically);
+  // TYPE 3: Salary Based (Manual controls)
+  const type3MonthlySalary = parseFloat(salaryMonthlyInput) || 0;
+  const type3Days = Math.max(1, parseFloat(salaryTripDaysInput) || 1);
+  const type3ProRatedSalary = parseFloat(((type3MonthlySalary / 30) * type3Days).toFixed(2));
+  const hasDirectSalaryOverride = salaryDirectOverride !== '' && !Number.isNaN(parseFloat(salaryDirectOverride));
+  const type3TripSalary = hasDirectSalaryOverride ? parseFloat(salaryDirectOverride) || 0 : type3ProRatedSalary;
+  const type3Da = parseFloat(salaryDaInput) || 0;
+  const type3FixExp = parseFloat(salaryFixExpInput) || 0;
+  const type3OpeningTank = parseFloat(openingTankInput) || 0;
+  const type3ClosingTank = parseFloat(closingTankInput) || 0;
+  const type3NetTankConsumed = Math.max(0, (type3OpeningTank + totalHsdL) - type3ClosingTank);
+  const type3Mileage = parseFloat(primaryTrip.mileage ?? assetFallback?.mileage ?? 0);
+  const type3AllowedHsd = type3Mileage > 0 ? (finalKm / type3Mileage) : null;
+  const type3PassExp = parseFloat((totalActualFastag + type3Da + type3FixExp + totalOtherRoadExp).toFixed(2));
+  const type3RouteAdv = parseFloat((totalAdvPaid + totalActualFastag).toFixed(2));
+  const type3CashDiff = parseFloat((type3PassExp - type3RouteAdv).toFixed(2));
+  const type3Net = parseFloat((type3TripSalary + type3CashDiff).toFixed(2));
 
-  const totalOtherExpenses = otherExpenses.reduce((s, e) => s + parseFloat(e.amount || 0), 0);
+  const netFinalSettlement = activeType === 'TYPE_1' ? type1Net : activeType === 'TYPE_2' ? type2Net : type3Net;
+  const isJama = netFinalSettlement >= 0;
 
-  const driverWageRate = 3.5;
-  const driverWageAdvance = tripsList.reduce((s, t) => {
-    const tKm = parseFloat(t.total_km || 0);
-    return s + parseFloat(t.driver_advance || (tKm * driverWageRate).toFixed(2));
-  }, 0);
+  const sheetHeaderTitle =
+    activeType === 'TYPE_1'
+      ? 'TYPE 1: CAR RUNNING SHEET (₹4.5/KM • 5.5 KM/L) — PAGE 1: SUMMARY'
+      : activeType === 'TYPE_2'
+      ? 'TYPE 2: TRUCK RUNNING SHEET (₹22.25/KM • NO MILEAGE) — PAGE 1: SUMMARY'
+      : 'TYPE 3: SALARY BASED RUNNING SHEET — PAGE 1: SUMMARY';
 
-  const totalDriverOutflow = netHsdConsumedCost + totalActualFastag + totalOtherExpenses;
-  const netDriverBalance = totalRoadCashGiven - (totalOtherExpenses + driverWageAdvance);
+  const tripTableTitle =
+    activeType === 'TYPE_1' ? 'TRIP KMs & WAGE' : activeType === 'TYPE_2' ? 'RUNNING FREIGHT' : 'ROUTE TRIPS';
 
   return (
     <div className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[95vh] animate-in fade-in zoom-in-95">
-        <div className="flex justify-between items-center p-4 border-b bg-gray-50 print:hidden">
+        {/* TOP MODAL BAR */}
+        <div className="flex flex-wrap justify-between items-center gap-2 p-3.5 border-b bg-gray-50 print:hidden">
           <div className="flex items-center gap-2">
             <Receipt className="h-5 w-5 text-indigo-600" />
             <h3 className="font-bold text-slate-800 text-sm md:text-base">
-              {isMultiTrip ? `Combined Running Sheet (${tripsList.length} Trips)` : 'Trip Running Sheet & Driver Settlement'}
+              {isMultiTrip ? `Combined Running Sheet (${tripsList.length} Trips)` : 'Trip Running Sheet & Settlement'}
             </h3>
             <span className="bg-slate-200 text-slate-700 text-[10px] font-bold px-2 py-0.5 rounded">REGISTER FORMAT</span>
           </div>
-          <button onClick={onClose} className="p-1 hover:bg-gray-200 rounded-lg text-gray-500 cursor-pointer">
-            <X className="h-5 w-5" />
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg p-1 text-[11px] font-bold">
+              {[
+                { id: 'TYPE_1', label: 'Type 1 (₹4.5)' },
+                { id: 'TYPE_2', label: 'Type 2 (₹22.25)' },
+                { id: 'TYPE_3', label: 'Type 3 (Salary)' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSheetTypeOverride(opt.id)}
+                  className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                    activeType === opt.id
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button onClick={onClose} className="p-1.5 hover:bg-gray-200 rounded-lg text-gray-500 cursor-pointer">
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6 bg-slate-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
+        <div className="flex-1 overflow-y-auto p-5 bg-slate-100 print:overflow-visible print:max-h-none print:p-0 print:bg-white">
           {loading ? (
             <div className="flex justify-center items-center py-20 text-gray-400">
               <Loader2 className="h-8 w-8 animate-spin mr-2" /> Loading Running Sheet...
             </div>
           ) : (
-            <div ref={receiptRef} className="print-sheet-container bg-white p-8 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-4xl text-xs md:text-sm print:p-0 print:border-none print:shadow-none font-sans">
-              
-              <div className="border-b-2 border-slate-900 pb-3 mb-4 flex justify-between items-end break-inside-avoid">
-                <div>
-                  <h1 className="text-xl font-black text-slate-900 uppercase tracking-tight">{companyName}</h1>
-                  <p className="text-gray-500 font-medium text-xs">
-                    {isMultiTrip ? `Combined Vehicle Running Sheet (${tripsList.length} Selected Trips)` : 'Vehicle Trip Running Sheet'}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <span className="text-lg font-black text-slate-900">{vehicleNo}</span>
-                  <p className="text-xs font-bold text-gray-600">Driver: {driverDisplay}</p>
-                </div>
-              </div>
+            <div ref={receiptRef} className="print-sheet-container bg-white p-6 mx-auto shadow-sm border border-gray-200 rounded-xl max-w-4xl text-xs print:p-0 print:border-none print:shadow-none font-sans">
 
-              <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3 mb-4 text-xs break-inside-avoid">
-                <div>
-                  <span className="text-gray-400 block text-[10px] uppercase font-bold">{isMultiTrip ? 'Date Span' : 'Trip Dates'}</span>
-                  <span className="font-bold text-slate-800">{formatDate(earliestStart)} → {formatDate(latestEnd)}</span>
-                </div>
-                <div>
-                  <span className="text-gray-400 block text-[10px] uppercase font-bold">{isMultiTrip ? 'Combined Distance' : 'Route'}</span>
-                  <span className="font-bold text-slate-800">
-                    {isMultiTrip ? `${tripsList.length} Trips (${km.toFixed(1)} KM)` : `${primaryTrip.source_city} → ${primaryTrip.destination_city} (${km} KM)`}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-gray-400 block text-[10px] uppercase font-bold">FASTag Wallet Balance</span>
-                  <span className="font-bold text-emerald-700">{latestWalletBalance !== null && !Number.isNaN(latestWalletBalance) ? `₹${latestWalletBalance.toFixed(2)}` : 'Recorded'}</span>
-                </div>
-              </div>
-
-              {isMultiTrip && (
-                <div className="border border-slate-200 rounded-xl p-3 mb-5 bg-white break-inside-avoid">
-                  <span className="text-gray-500 block text-[10px] uppercase font-bold mb-2">Included Routes & Tracking Numbers</span>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
-                    {routesSummary.map((r) => (
-                      <div key={r.trip_id || r.index} className="flex items-center justify-between bg-slate-50 px-2.5 py-1.5 rounded border border-slate-100">
-                        <span className="font-semibold text-slate-800 truncate">
-                          <span className="text-indigo-700 font-bold">Route {r.index}:</span> {r.tracking_number} ({r.route})
-                        </span>
-                        <span className="font-bold text-slate-600 ml-2 whitespace-nowrap">{r.km} KM</span>
-                      </div>
-                    ))}
+              {/* TYPE 3 MANUAL SALARY & TANK CONTROLS (HIDDEN ON PRINT) */}
+              {activeType === 'TYPE_3' && (
+                <div className="mb-4 p-3 bg-purple-50/70 border border-purple-200 rounded-xl print:hidden">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[11px] font-black uppercase tracking-wider text-purple-900">
+                      Type 3 Manual Salary &amp; Trip Controls (Editable for Sheet Preview/Print)
+                    </span>
+                    <span className="text-[10px] text-purple-700 font-semibold">Fleet profile untouched unless updated in Fleet Registry</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-[11px]">
+                    <div>
+                      <label className="block font-bold text-purple-900 mb-0.5">Monthly Salary (₹)</label>
+                      <input type="number" className="w-full border border-purple-300 bg-white rounded px-2 py-1 text-xs font-bold" placeholder="e.g. 18000" value={salaryMonthlyInput} onChange={e => setSalaryMonthlyInput(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-purple-900 mb-0.5">Trip Days</label>
+                      <input type="number" min="1" className="w-full border border-purple-300 bg-white rounded px-2 py-1 text-xs font-bold" value={salaryTripDaysInput} onChange={e => setSalaryTripDaysInput(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-purple-900 mb-0.5">Salary Override (₹)</label>
+                      <input type="number" className="w-full border border-purple-300 bg-white rounded px-2 py-1 text-xs font-bold" placeholder="Optional" value={salaryDirectOverride} onChange={e => setSalaryDirectOverride(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-purple-900 mb-0.5">DA (₹)</label>
+                      <input type="number" className="w-full border border-purple-300 bg-white rounded px-2 py-1 text-xs font-bold" value={salaryDaInput} onChange={e => setSalaryDaInput(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-purple-900 mb-0.5">Fix Exp (₹)</label>
+                      <input type="number" className="w-full border border-purple-300 bg-white rounded px-2 py-1 text-xs font-bold" value={salaryFixExpInput} onChange={e => setSalaryFixExpInput(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-amber-900 mb-0.5">Open Tank (L)</label>
+                      <input type="number" step="0.1" className="w-full border border-amber-300 bg-white rounded px-2 py-1 text-xs font-bold" value={openingTankInput} onChange={e => setOpeningTankInput(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-amber-900 mb-0.5">Close Tank (L)</label>
+                      <input type="number" step="0.1" className="w-full border border-amber-300 bg-white rounded px-2 py-1 text-xs font-bold" value={closingTankInput} onChange={e => setClosingTankInput(e.target.value)} />
+                    </div>
                   </div>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
-                <div className="border border-amber-200 rounded-xl overflow-hidden bg-white">
-                  <div className="bg-amber-50 px-3 py-2 border-b border-amber-200 flex justify-between items-center">
-                    <span className="font-bold text-xs text-amber-900">⛽ HSD (Diesel) Entries</span>
-                    <span className="text-[10px] font-bold text-amber-700">{dieselEntries.length} Refuels</span>
+              {/* ==================== PAGE 1: FRONT SUMMARY ==================== */}
+              <div className="print-page-1" style={{ breakAfter: 'page', pageBreakAfter: 'always' }}>
+                {/* Top Company & Running Sheet Type Header */}
+                <div className="border-b-2 border-slate-900 pb-2 mb-2.5 flex justify-between items-end break-inside-avoid">
+                  <div>
+                    <h1 className="text-lg font-black text-slate-900 uppercase tracking-tight leading-none">{companyName}</h1>
+                    <p className="text-[11px] font-extrabold text-blue-700 mt-1 uppercase tracking-wide">{sheetHeaderTitle}</p>
                   </div>
-                  <table className="w-full table-fixed text-[11px] text-left">
-                    <thead className="bg-amber-50/50 text-amber-800 font-bold border-b text-[10px]">
-                      <tr>
-                        <th className="p-2 w-[36%]">Date / Time</th>
-                        {isMultiTrip && <th className="p-2 w-[24%]">Trip</th>}
-                        <th className="p-2 w-[18%]">Liters</th>
-                        <th className="p-2 text-right w-[22%]">Amount (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {hsdOpeningTank > 0 && (
-                        <tr className="bg-amber-50/20">
-                          <td className="p-2 text-gray-500 italic" colSpan={isMultiTrip ? 2 : 1}>Opening Tank</td>
-                          <td className="p-2 font-bold">{hsdOpeningTank} L</td>
-                          <td className="p-2 text-right text-gray-500">-</td>
-                        </tr>
-                      )}
-                      {dieselEntries.map((d, i) => (
-                        <tr key={i}>
-                          <td className="p-2 text-gray-600 break-words">{d.txn_time || formatDate(d.date)}</td>
-                          {isMultiTrip && <td className="p-2 text-gray-500 font-semibold truncate">{d._tripRef}</td>}
-                          <td className="p-2 font-bold text-slate-800">{parseFloat(d.liters || 0).toFixed(1)} L</td>
-                          <td className="p-2 text-right font-bold text-amber-800">₹{parseFloat(d.amount || 0).toFixed(2)}</td>
-                        </tr>
-                      ))}
-                      {dieselEntries.length === 0 && (
-                        <tr><td colSpan={isMultiTrip ? 4 : 3} className="p-3 text-center text-gray-400 italic">No fuel entries logged</td></tr>
-                      )}
-                    </tbody>
-                    <tfoot className="bg-amber-50 font-bold border-t border-amber-200 text-xs">
-                      <tr>
-                        <td className="p-2 text-amber-900" colSpan={isMultiTrip ? 2 : 1}>Total Filled</td>
-                        <td className="p-2">{totalHsdFilledLiters.toFixed(1)} L</td>
-                        <td className="p-2 text-right text-amber-900">₹{totalHsdFilledCost.toFixed(2)}</td>
-                      </tr>
-                      {hsdClosingTank > 0 && (
-                        <tr className="text-emerald-800 bg-emerald-50/50">
-                          <td className="p-2" colSpan={isMultiTrip ? 2 : 1}>Less Closing Tank</td>
-                          <td className="p-2">-{hsdClosingTank} L</td>
-                          <td className="p-2 text-right">-₹{(hsdClosingTank * avgDieselRate).toFixed(2)}</td>
-                        </tr>
-                      )}
-                      <tr className="bg-amber-100 text-amber-950 font-black">
-                        <td className="p-2" colSpan={isMultiTrip ? 2 : 1}>Net HSD Used</td>
-                        <td className="p-2">{netHsdConsumedLiters.toFixed(1)} L</td>
-                        <td className="p-2 text-right">₹{netHsdConsumedCost.toFixed(2)}</td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                  <div className="text-right">
+                    <span className="text-base font-black text-slate-900">{vehicleNo}</span>
+                    <p className="text-[11px] font-bold text-gray-600">{isMultiTrip ? `${tripsList.length} Selected Trips` : primaryTrip.tracking_number}</p>
+                  </div>
                 </div>
 
-                <div className="border border-indigo-200 rounded-xl overflow-hidden bg-white">
-                  <div className="bg-indigo-50 px-3 py-2 border-b border-indigo-200 flex justify-between items-center">
-                    <span className="font-bold text-xs text-indigo-900">💵 Road Cash Advances Given</span>
-                    <span className="text-[10px] font-bold text-indigo-700">{roadCashList.length} Disbursed</span>
+                {/* Metadata Row */}
+                <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2 mb-2.5 text-[11px] break-inside-avoid">
+                  <div>
+                    <span className="text-gray-400 block text-[9px] uppercase font-bold">Vehicle No.</span>
+                    <span className="font-black text-slate-900">{vehicleNo || '-'}</span>
                   </div>
-                  <table className="w-full table-fixed text-[11px] text-left">
-                    <thead className="bg-indigo-50/50 text-indigo-800 font-bold border-b text-[10px]">
-                      <tr>
-                        <th className="p-2 w-[32%]">Date / Time</th>
-                        <th className="p-2 w-[44%]">{isMultiTrip ? 'Trip / Source' : 'Source / Notes'}</th>
-                        <th className="p-2 text-right w-[24%]">Amount (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {roadCashList.map((a, i) => (
-                        <tr key={i}>
-                          <td className="p-2 text-gray-600 break-words">{a.txn_time || formatDate(a.date)}</td>
-                          <td className="p-2 text-gray-700 truncate">
-                            {isMultiTrip && <span className="text-[10px] font-bold text-indigo-700 mr-1">[{a._tripRef}]</span>}
-                            {a.source || a.reason || 'Cash Float'}
+                  <div>
+                    <span className="text-gray-400 block text-[9px] uppercase font-bold">Driver Name</span>
+                    <span className="font-bold text-slate-800 uppercase">{driverDisplay}</span>
+                  </div>
+                  <div>
+                    <span className="text-gray-400 block text-[9px] uppercase font-bold">{isMultiTrip ? 'Date Span' : 'Trip Date Span'}</span>
+                    <span className="font-bold text-slate-800">{formatDate(earliestStart)} → {formatDate(latestEnd)}</span>
+                  </div>
+                </div>
+
+                {/* ROW 1: Trip KMs & Amt (2fr) + FASTag Summary (1fr) */}
+                <div className="grid grid-cols-1 md:grid-cols-[2fr_1fr] print:grid-cols-[2fr_1fr] gap-2.5 mb-2.5 break-inside-avoid">
+                  {/* Left Card: Trip KMs & Amt with Editable Manual Final KM */}
+                  <div className="border border-slate-300 rounded-xl overflow-hidden bg-white flex flex-col">
+                    <div className="bg-slate-900 text-white px-2.5 py-1.5 flex justify-between items-center">
+                      <span className="font-bold text-[10px] uppercase tracking-wider">{tripTableTitle}</span>
+                      <span className="text-[10px] text-slate-300 font-semibold">{tripsList.length} {tripsList.length === 1 ? 'Trip' : 'Trips'}</span>
+                    </div>
+                    <table className="w-full table-fixed text-[10px] text-left flex-1">
+                      <thead className="bg-slate-100 text-slate-700 font-bold border-b text-[9px]">
+                        <tr>
+                          <th className="p-1.5 w-[13%]">S.No.</th>
+                          <th className="p-1.5 w-[45%]">Trip / Route</th>
+                          <th className="p-1.5 w-[20%] text-right">KM</th>
+                          <th className="p-1.5 w-[22%] text-right">Amt (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {tripsList.map((t, idx) => {
+                          const tKm = parseFloat(t.total_km || 0);
+                          const rowAmt = activeType === 'TYPE_1' ? tKm * 4.5 : activeType === 'TYPE_2' ? tKm * 22.25 : null;
+                          return (
+                            <tr key={t.trip_id || idx}>
+                              <td className="p-1.5 font-bold text-slate-600">Trip-{idx + 1}</td>
+                              <td className="p-1.5 text-slate-800 font-semibold truncate" title={`${t.source_city || '-'} → ${t.destination_city || '-'}`}>
+                                {t.source_city || '-'} → {t.destination_city || '-'}
+                              </td>
+                              <td className="p-1.5 text-right font-bold text-slate-700 whitespace-nowrap">{tKm.toFixed(1)}</td>
+                              <td className="p-1.5 text-right font-bold text-slate-900 whitespace-nowrap">
+                                {rowAmt !== null ? `₹${rowAmt.toFixed(2)}` : <span className="text-purple-700 text-[9px]">Fixed Salary</span>}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="bg-slate-100 border-t border-slate-300 font-black text-[10px]">
+                        <tr>
+                          <td className="p-1.5 text-slate-900">Final Total</td>
+                          <td className="p-1.5 text-slate-700">
+                            <span>{tripsList.length} {tripsList.length === 1 ? 'Trip' : 'Trips'}</span>
+                            {isKmEdited && (
+                              <span className="ml-1 text-[9px] font-semibold text-gray-500 print:hidden">(Sys: {summedTripKm.toFixed(1)})</span>
+                            )}
                           </td>
-                          <td className="p-2 text-right font-bold text-indigo-800">₹{parseFloat(a.amount || 0).toFixed(2)}</td>
+                          <td className="p-1.5 text-right text-slate-900 whitespace-nowrap">
+                            <span className="inline-flex items-center justify-end gap-1 print:hidden">
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                aria-label="Final KM"
+                                value={manualKmInput}
+                                onChange={e => setManualKmInput(e.target.value)}
+                                className="w-16 border border-indigo-300 bg-white rounded px-1 py-0.5 text-right font-black text-slate-900 text-[10px] outline-none focus:ring-1 focus:ring-indigo-500"
+                              />
+                              {isKmEdited && (
+                                <button
+                                  type="button"
+                                  onClick={() => setManualKmInput(String(summedTripKm))}
+                                  className="text-[9px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                                  title="Reset to dispatch KM"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </span>
+                            <span className="hidden print:inline font-black">{finalKm % 1 === 0 ? finalKm : finalKm.toFixed(1)} KM</span>
+                          </td>
+                          <td className="p-1.5 text-right text-blue-700 whitespace-nowrap">
+                            ₹{(activeType === 'TYPE_1' ? type1WageTotal : activeType === 'TYPE_2' ? type2Gross : type3TripSalary).toFixed(2)}
+                          </td>
                         </tr>
-                      ))}
-                      {roadCashList.length === 0 && (
-                        <tr><td colSpan="3" className="p-3 text-center text-gray-400 italic">No cash advances logged</td></tr>
-                      )}
-                    </tbody>
-                    <tfoot className="bg-indigo-50 font-bold border-t border-indigo-200 text-xs">
-                      <tr>
-                        <td colSpan="2" className="p-2 text-indigo-900">Total Cash Advances Given</td>
-                        <td className="p-2 text-right text-indigo-900 font-black">₹{totalRoadCashGiven.toFixed(2)}</td>
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </div>
-
-              {otherExpenses.length > 0 && (
-                <div className="border border-slate-200 rounded-xl overflow-hidden mb-5 bg-white">
-                  <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex justify-between items-center">
-                    <span className="font-bold text-xs text-slate-900">🧾 Other Road Expenses</span>
-                    <span className="text-[10px] font-bold text-slate-600">{otherExpenses.length} Entries</span>
+                      </tfoot>
+                    </table>
                   </div>
-                  <table className="w-full table-fixed text-[11px] text-left">
-                    <thead className="bg-slate-50/50 text-slate-700 font-bold border-b text-[10px]">
-                      <tr>
-                        <th className="p-2 w-[20%]">Date</th>
-                        {isMultiTrip && <th className="p-2 w-[20%]">Trip</th>}
-                        <th className="p-2 w-[20%]">Category</th>
-                        <th className="p-2 w-[24%]">Notes / Place</th>
-                        <th className="p-2 text-right w-[16%]">Amount (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {otherExpenses.map((e, i) => (
-                        <tr key={i}>
-                          <td className="p-2 text-gray-600">{e.txn_time || formatDate(e.date)}</td>
-                          {isMultiTrip && <td className="p-2 text-gray-500 font-semibold truncate">{e._tripRef}</td>}
-                          <td className="p-2 font-bold text-slate-800">{e.category || 'Expense'}</td>
-                          <td className="p-2 text-gray-600 truncate">{[e.place, e.reason].filter(Boolean).join(' - ') || '-'}</td>
-                          <td className="p-2 text-right font-bold text-slate-900">₹{parseFloat(e.amount || 0).toFixed(2)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                    <tfoot className="bg-slate-50 font-bold border-t border-slate-200 text-xs">
-                      <tr>
-                        <td colSpan={isMultiTrip ? 4 : 3} className="p-2 text-slate-900">Total Other Road Expenses</td>
-                        <td className="p-2 text-right text-slate-900 font-black">₹{totalOtherExpenses.toFixed(2)}</td>
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              )}
 
-              <div className="border border-emerald-200 rounded-xl overflow-hidden mb-5 bg-white">
-                <div className="bg-emerald-50 px-3 py-2 border-b border-emerald-200 flex justify-between items-center">
-                  <span className="font-bold text-xs text-emerald-900 flex items-center gap-1.5">
-                    🚗 FASTag Toll Deductions ({sortedFastagDetails.length} Tolls Recorded)
-                  </span>
-                  <div className="flex items-center gap-3">
-                    <span className="text-[10px] font-black text-emerald-800">Total Toll: ₹{totalActualFastag.toFixed(2)}</span>
-                    {sortedFastagDetails.length > 8 && (
-                      <button 
-                        type="button"
-                        onClick={() => setShowAllTolls(!showAllTolls)} 
-                        className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 bg-white border border-emerald-300 px-2 py-0.5 rounded cursor-pointer print:hidden transition"
-                      >
-                        {showAllTolls ? "Collapse View" : `Expand All (${sortedFastagDetails.length})`}
-                      </button>
+                  {/* Right Card: FASTag Summary (ONLY Toll Transactions & Total Actual FASTag — No Closing Wallet Balance) */}
+                  <div className="border border-emerald-200 rounded-xl overflow-hidden bg-white flex flex-col">
+                    <div className="bg-slate-800 text-white px-2.5 py-1.5 flex justify-between items-center">
+                      <span className="font-bold text-[10px] uppercase tracking-wider">FASTAG</span>
+                      <span className="text-[10px] text-emerald-300 font-semibold">Page 2 Logs</span>
+                    </div>
+                    <div className="p-2.5 space-y-2.5 flex-1 flex flex-col justify-center text-[10px]">
+                      <div className="flex justify-between items-center border-b border-gray-100 pb-2">
+                        <span className="text-gray-600 font-medium">Toll Transactions:</span>
+                        <span className="font-black text-slate-900">{sortedFastagDetails.length} Deductions</span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-600 font-medium">Total Actual FASTag:</span>
+                        <span className="font-black text-emerald-700">₹{totalActualFastag.toFixed(2)}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* ROW 2: HSD (DIESEL) TAKEN | UNIFIED 2-COLUMN ADV CARD */}
+                <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-2.5 mb-2.5 break-inside-avoid">
+                  {/* Card 1: HSD (Diesel) Taken (+ Driver Fuel Rate sub-box for Type 2) */}
+                  <div className="border border-amber-200 rounded-xl overflow-hidden bg-white flex flex-col">
+                    <div className="bg-slate-900 text-white px-2.5 py-1.5 flex justify-between items-center gap-1">
+                      <span className="font-bold text-[10px] uppercase tracking-wider truncate">HSD (DIESEL) TAKEN</span>
+                      <span className="text-[10px] text-amber-300 font-bold whitespace-nowrap">{dieselEntries.length}</span>
+                    </div>
+                    <table className="w-full table-fixed text-[10px] text-left flex-1">
+                      <thead className="bg-amber-50/70 text-amber-900 font-bold border-b text-[9px]">
+                        <tr>
+                          <th className="p-1.5 w-[40%]">Date</th>
+                          <th className="p-1.5 w-[26%] text-right">Qty (L)</th>
+                          <th className="p-1.5 w-[34%] text-right">Amount (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {dieselEntries.map((d, i) => (
+                          <tr key={i}>
+                            <td className="p-1.5 text-gray-700 break-words">
+                              {formatRunningSheetDate(d.date)}
+                              {isMultiTrip && <span className="block text-[8px] text-amber-700 font-semibold">{d._tripRef}</span>}
+                            </td>
+                            <td className="p-1.5 text-right font-bold text-slate-800 whitespace-nowrap">{parseFloat(d.liters || 0).toFixed(1)} L</td>
+                            <td className="p-1.5 text-right font-bold text-amber-800 whitespace-nowrap">₹{parseFloat(d.amount || 0).toFixed(2)}</td>
+                          </tr>
+                        ))}
+                        {dieselEntries.length === 0 && (
+                          <tr><td colSpan="3" className="p-2.5 text-center text-gray-400 italic">No HSD entries</td></tr>
+                        )}
+                      </tbody>
+                      <tfoot className="bg-amber-50 font-bold border-t border-amber-200 text-[10px]">
+                        <tr>
+                          <td className="p-1.5 text-amber-950 font-black">Pump Total</td>
+                          <td className="p-1.5 text-right text-slate-900 font-black whitespace-nowrap">{totalHsdL.toFixed(1)} L</td>
+                          <td className="p-1.5 text-right text-amber-950 font-black whitespace-nowrap">₹{totalHsdPumpAmt.toFixed(2)}</td>
+                        </tr>
+                        {activeType === 'TYPE_3' && (type3OpeningTank > 0 || type3ClosingTank > 0) && (
+                          <tr className="text-[9px] text-slate-700 bg-amber-100/50">
+                            <td className="p-1">Open {type3OpeningTank}L / Close {type3ClosingTank}L</td>
+                            <td className="p-1 text-right font-bold" colSpan="2">Net Used: {type3NetTankConsumed.toFixed(1)} L</td>
+                          </tr>
+                        )}
+                      </tfoot>
+                    </table>
+
+                    {/* Driver Fuel Rate Sub-Box Directly Beneath HSD Card Total (Type 2) */}
+                    {activeType === 'TYPE_2' && (
+                      <div className="border-t border-amber-300 bg-amber-100/70 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-amber-950">Driver Fuel Rate (Default ₹99/L):</span>
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            aria-label="Driver Fuel Rate"
+                            value={driverFuelRateInput}
+                            onChange={e => setDriverFuelRateInput(e.target.value)}
+                            className="w-16 border border-amber-400 bg-white rounded px-1.5 py-0.5 text-right font-black text-amber-950 print:hidden"
+                          />
+                          <span className="hidden print:inline font-black text-amber-950">₹{driverFuelRate}/L</span>
+                        </div>
+                        <span className="font-black text-amber-950 whitespace-nowrap">
+                          {totalHsdL.toFixed(1)} L × ₹{driverFuelRate} = ₹{type2DriverFuelAmt.toFixed(2)}
+                        </span>
+                      </div>
                     )}
                   </div>
-                </div>
 
-                <div className={showAllTolls ? "max-h-96 overflow-y-auto print:max-h-none print:overflow-visible" : ""}>
-                  <table className="w-full table-fixed text-[11px] text-left">
-                    <thead className="bg-emerald-50/50 text-emerald-900 font-bold border-b text-[10px] sticky top-0 print:static">
-                      <tr>
-                        <th className="p-2 w-[22%]">Transaction Time</th>
-                        <th className="p-2 w-[20%]">Accounting Time</th>
-                        <th className="p-2 w-[30%]">{isMultiTrip ? 'Toll Plaza (Trip)' : 'Toll Plaza Name'}</th>
-                        <th className="p-2 text-right w-[14%]">Amount (₹)</th>
-                        <th className="p-2 text-right w-[14%]">Balance (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {sortedFastagDetails.map((f, i) => {
-                        const isHiddenOnScreen = !showAllTolls && i >= 8;
-                        const amtNum = parseFloat(f.amount || 0);
-                        return (
-                          <tr key={i} className={`hover:bg-emerald-50/40 transition ${isHiddenOnScreen ? 'hidden print:table-row' : ''}`}>
-                            <td className="p-2 text-slate-800 font-semibold break-words">{f.txn_time || formatDate(f.date)}</td>
-                            <td className="p-2 text-gray-500 break-words">{f.acct_time || '-'}</td>
-                            <td className="p-2 text-slate-800 font-medium break-words">
-                              {f.place || 'Toll Plaza'}
-                              {isMultiTrip && <span className="text-[10px] text-emerald-700 font-semibold ml-1">({f._tripRef})</span>}
-                            </td>
-                            <td className={`p-2 text-right font-bold whitespace-nowrap ${amtNum === 0 ? 'text-gray-400' : 'text-emerald-700'}`}>₹{amtNum.toFixed(2)}</td>
-                            <td className="p-2 text-right font-medium text-gray-600 whitespace-nowrap">{f.balance !== undefined && f.balance !== null && f.balance !== '' ? `₹${parseFloat(f.balance).toFixed(2)}` : '-'}</td>
+                  {/* Card 2: Strictly 2-Column ADV Card (Date | Amount (₹) + Total) */}
+                  <div className="border border-indigo-200 rounded-xl overflow-hidden bg-white flex flex-col">
+                    <div className="bg-slate-900 text-white px-2.5 py-1.5 flex justify-between items-center gap-1">
+                      <span className="font-bold text-[10px] uppercase tracking-wider truncate">ADV (ADVANCES PAID)</span>
+                      <span className="text-[10px] text-indigo-300 font-bold whitespace-nowrap">{unifiedAdvances.length}</span>
+                    </div>
+                    <table className="w-full table-fixed text-[10px] text-left flex-1">
+                      <thead className="bg-indigo-50/70 text-indigo-900 font-bold border-b text-[9px]">
+                        <tr>
+                          <th className="p-1.5 w-[55%]">Date</th>
+                          <th className="p-1.5 w-[45%] text-right">Amount (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {unifiedAdvances.map((a, i) => (
+                          <tr key={i}>
+                            <td className="p-1.5 text-gray-700 font-medium">{formatRunningSheetDate(a.date)}</td>
+                            <td className="p-1.5 text-right font-bold text-indigo-800 whitespace-nowrap">₹{parseFloat(a.amount || 0).toFixed(2)}</td>
                           </tr>
-                        );
-                      })}
-                      {sortedFastagDetails.length === 0 && (
-                        <tr><td colSpan="5" className="p-3 text-center text-gray-400 italic">No FASTag tolls recorded</td></tr>
-                      )}
-                    </tbody>
-                    <tfoot className="bg-emerald-50 font-bold border-t border-emerald-200 text-xs">
-                      <tr>
-                        <td colSpan="3" className="p-2 text-emerald-950 uppercase">Total Actual FASTag Tolls</td>
-                        <td className="p-2 text-right text-emerald-950 font-black">₹{totalActualFastag.toFixed(2)}</td>
-                        <td></td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                        ))}
+                        {unifiedAdvances.length === 0 && (
+                          <tr><td colSpan="2" className="p-2.5 text-center text-gray-400 italic">No advance entries</td></tr>
+                        )}
+                      </tbody>
+                      <tfoot className="bg-indigo-50 font-bold border-t border-indigo-200 text-[10px]">
+                        <tr>
+                          <td className="p-1.5 text-indigo-950 font-black">Total</td>
+                          <td className="p-1.5 text-right text-indigo-950 font-black whitespace-nowrap">₹{totalAdvPaid.toFixed(2)}</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
                 </div>
-              </div>
 
-              <div className="border-2 border-slate-900 rounded-xl p-4 bg-slate-50 break-inside-avoid">
-                <h4 className="font-black text-xs uppercase tracking-wider text-slate-900 border-b border-slate-300 pb-2 mb-3">
-                  {isMultiTrip ? 'Consolidated Trip Outflow & Driver Hisaab Settlement' : 'Trip Outflow & Driver Hisaab Settlement'}
-                </h4>
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">1. Net HSD Used:</span>
-                    <span className="font-bold">₹{netHsdConsumedCost.toFixed(2)}</span>
+                {/* ROW 3: TYPE-SPECIFIC CALCULATION PANELS */}
+                <div className={`grid gap-2 mb-2.5 break-inside-avoid ${activeType === 'TYPE_2' ? 'grid-cols-1 md:grid-cols-3 print:grid-cols-3' : 'grid-cols-1 md:grid-cols-2 print:grid-cols-2'}`}>
+                  {/* Left: Calculation (Estimate) */}
+                  <div className="border border-slate-300 rounded-xl overflow-hidden bg-white">
+                    <div className="bg-slate-800 text-white px-2.5 py-1.5 font-bold text-[10px] uppercase tracking-wider">
+                      Calculation (Estimate)
+                    </div>
+                    <div className="p-2.5 space-y-1 text-[10px]">
+                      {activeType === 'TYPE_1' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Final KM (Manual):</span><span className="font-bold text-slate-900">{finalKm.toFixed(1)} KM</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Total Wage @ ₹4.5/km:</span><span className="font-bold text-slate-900">₹{type1WageTotal.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Driver Adv Est. (₹3.5/km):</span><span className="font-semibold text-blue-700">₹{type1EstAdv.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Remaining Wage (₹1.0/km):</span><span className="font-semibold text-slate-700">₹{type1EstRem.toFixed(2)}</span></div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="text-gray-600 font-semibold">Allowed HSD (KM ÷ 5.5):</span><span className="font-black text-amber-800">{type1AllowedHsdL.toFixed(2)} L</span></div>
+                        </>
+                      )}
+                      {activeType === 'TYPE_2' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Final KM (Manual):</span><span className="font-bold text-slate-900">{finalKm.toFixed(1)} KM</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Fixed Rate:</span><span className="font-bold text-slate-900">₹22.25 / KM</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Est. Value:</span><span className="font-black text-slate-900">₹{type2Gross.toFixed(2)}</span></div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="text-gray-600">Mileage Policy:</span><span className="font-bold text-amber-700">No Mileage Check</span></div>
+                        </>
+                      )}
+                      {activeType === 'TYPE_3' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Final KM (Manual):</span><span className="font-bold text-slate-900">{finalKm.toFixed(1)} KM</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Monthly Base Salary:</span><span className="font-bold text-slate-900">₹{type3MonthlySalary.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Trip Days:</span><span className="font-bold text-slate-900">{type3Days} Day(s)</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">{hasDirectSalaryOverride ? 'Manual Trip Salary:' : 'Pro-rated Trip Salary:'}</span><span className="font-black text-purple-800">₹{type3TripSalary.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Fixed Allowance (DA + Fix):</span><span className="font-bold text-slate-800">₹{(type3Da + type3FixExp).toFixed(2)}</span></div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="text-gray-600">Allowed HSD:</span><span className="font-bold text-amber-800">{type3AllowedHsd !== null ? `${type3AllowedHsd.toFixed(2)} L @ ${type3Mileage} km/L` : 'Optional'}</span></div>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">2. Actual FASTag Tolls:</span>
-                    <span className="font-bold">₹{totalActualFastag.toFixed(2)}</span>
+
+                  {/* Middle/Right: Calculation (Actual) */}
+                  <div className="border border-slate-300 rounded-xl overflow-hidden bg-white">
+                    <div className="bg-slate-800 text-white px-2.5 py-1.5 flex justify-between items-center">
+                      <span className="font-bold text-[10px] uppercase tracking-wider">Calculation (Actual)</span>
+                      {activeType === 'TYPE_1' && (
+                        <div className="flex items-center gap-1 print:hidden text-[9px]">
+                          <span className="text-slate-300">Rate:</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            placeholder={computedAvgFuelRate > 0 ? computedAvgFuelRate.toFixed(2) : '0'}
+                            value={dieselRateOverride}
+                            onChange={e => setDieselRateOverride(e.target.value)}
+                            className="w-14 px-1 py-0.5 rounded text-slate-900 bg-white font-bold text-right"
+                            title="Override Avg Fuel Rate (₹/L)"
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-2.5 space-y-1 text-[10px]">
+                      {activeType === 'TYPE_1' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Actual HSD Taken:</span><span className="font-bold text-amber-800">{totalHsdL.toFixed(2)} L (₹{totalHsdPumpAmt.toFixed(2)})</span></div>
+                          <div className="flex justify-between">
+                            <span className="text-gray-600">HSD Saved / Excess:</span>
+                            <span className={`font-bold ${type1SavedL >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {type1SavedL >= 0 ? '+' : ''}{type1SavedL.toFixed(2)} L ({type1SavedL >= 0 ? 'Saved' : 'Excess'})
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-gray-600">Mileage Bonus (@ ₹{effectiveDieselRate.toFixed(2)}/L):</span>
+                            <span className={`font-bold ${type1MileageBonus >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {type1MileageBonus >= 0 ? '+' : '-'}₹{Math.abs(type1MileageBonus).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="font-bold text-slate-800">Total Earned (Wage + Bonus):</span><span className="font-black text-slate-900">₹{type1TotalEarned.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: Total ADV Paid:</span><span className="font-bold text-rose-700">-₹{totalAdvPaid.toFixed(2)}</span></div>
+                          <div className="text-[9px] text-gray-500 pt-0.5">FASTag Tolls (₹{totalActualFastag.toFixed(2)}) shown as info only — not deducted.</div>
+                        </>
+                      )}
+                      {activeType === 'TYPE_2' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Gross Value:</span><span className="font-bold text-slate-900">₹{type2Gross.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: HSD (@ ₹{driverFuelRate}/L):</span><span className="font-bold text-amber-800">-₹{type2DriverFuelAmt.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: FASTag:</span><span className="font-bold text-emerald-700">-₹{totalActualFastag.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: Advance:</span><span className="font-bold text-indigo-700">-₹{totalAdvPaid.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: Others (Misc.):</span><span className="font-bold text-slate-700">-₹{type2OthersTotal.toFixed(2)}</span></div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="font-bold text-slate-800">Total Expenses:</span><span className="font-black text-rose-700">₹{type2Expenses.toFixed(2)}</span></div>
+                        </>
+                      )}
+                      {activeType === 'TYPE_3' && (
+                        <>
+                          <div className="flex justify-between"><span className="text-gray-600">Total Pass Expenses (FASTag+DA+Fix+Road):</span><span className="font-bold text-slate-900">₹{type3PassExp.toFixed(2)}</span></div>
+                          <div className="flex justify-between"><span className="text-gray-600">Less: Route Advance (Total ADV + FASTag):</span><span className="font-bold text-indigo-700">-₹{type3RouteAdv.toFixed(2)}</span></div>
+                          <div className="flex justify-between">
+                            <span className="text-gray-600">Net Cash Diff (Pass − Advance):</span>
+                            <span className={`font-bold ${type3CashDiff >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {type3CashDiff >= 0 ? '+' : '-'}₹{Math.abs(type3CashDiff).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between"><span className="text-gray-600">Add: Trip Salary:</span><span className="font-bold text-purple-800">+₹{type3TripSalary.toFixed(2)}</span></div>
+                          <div className="flex justify-between pt-1 border-t border-gray-100"><span className="font-bold text-slate-800">Driver Earned Total:</span><span className="font-black text-slate-900">₹{type3Net.toFixed(2)}</span></div>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">3. Other Road Expenses:</span>
-                    <span className="font-bold">₹{totalOtherExpenses.toFixed(2)}</span>
+
+                  {/* Card 3 (TYPE 2 ONLY): Others (Misc. Expenses) Editable 7 Rows */}
+                  {activeType === 'TYPE_2' && (
+                    <div className="border border-slate-300 rounded-xl overflow-hidden bg-white flex flex-col">
+                      <div className="bg-slate-800 text-white px-2.5 py-1.5 font-bold text-[10px] uppercase tracking-wider">
+                        Others (Misc. Expenses)
+                      </div>
+                      <div className="p-2 space-y-1 text-[9.5px] flex-1">
+                        {OTHERS_MISC_FIELDS.map(({ key, label }) => {
+                          const valNum = parseFloat(othersMisc[key]) || 0;
+                          return (
+                            <div key={key} className="flex items-center justify-between gap-1.5">
+                              <span className="text-gray-700 truncate">{label}</span>
+                              <input
+                                type="number"
+                                step="1"
+                                min="0"
+                                aria-label={label}
+                                value={othersMisc[key]}
+                                onChange={e => setOthersMisc(prev => ({ ...prev, [key]: e.target.value }))}
+                                className="w-16 border border-gray-300 rounded px-1 py-0.5 text-right font-bold text-slate-800 print:hidden"
+                              />
+                              <span className="hidden print:inline font-bold text-slate-900 whitespace-nowrap">₹{valNum.toFixed(2)}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="bg-slate-100 border-t border-slate-300 px-2.5 py-1.5 flex justify-between items-center text-[10px] font-black">
+                        <span className="text-slate-900">Total Others</span>
+                        <span className="text-slate-900">₹{type2OthersTotal.toFixed(2)}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* ROW 4: FULL-WIDTH BLUE SUMMARY / HISAAB CARD */}
+                <div className="rounded-xl bg-blue-600 text-white p-3 shadow-sm flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 break-inside-avoid">
+                  <div className="space-y-1">
+                    <h4 className="text-[11px] font-black uppercase tracking-wider text-blue-100">Summary / Hisaab</h4>
+                    {activeType === 'TYPE_1' && (
+                      <p className="text-[11px] font-semibold text-white">
+                        Wage ₹{type1WageTotal.toFixed(2)} {type1MileageBonus >= 0 ? '+' : '−'} Mileage Bonus ₹{Math.abs(type1MileageBonus).toFixed(2)} − Total ADV ₹{totalAdvPaid.toFixed(2)}
+                      </p>
+                    )}
+                    {activeType === 'TYPE_2' && (
+                      <p className="text-[11px] font-semibold text-white">
+                        Gross ₹{type2Gross.toFixed(2)} − (Driver HSD ₹{type2DriverFuelAmt.toFixed(2)} + FASTag ₹{totalActualFastag.toFixed(2)} + ADV ₹{totalAdvPaid.toFixed(2)} + Others ₹{type2OthersTotal.toFixed(2)})
+                      </p>
+                    )}
+                    {activeType === 'TYPE_3' && (
+                      <p className="text-[11px] font-semibold text-white">
+                        Trip Salary ₹{type3TripSalary.toFixed(2)} + Pass Exp ₹{type3PassExp.toFixed(2)} − Route Adv ₹{type3RouteAdv.toFixed(2)}
+                      </p>
+                    )}
+                    <p className="text-[9px] text-blue-100/90 italic">
+                      [Page 1: Front Summary — Detailed Toll logs, Advance breakdown &amp; Pump receipts follow on Page 2]
+                    </p>
                   </div>
-                  <div className="flex justify-between pt-1 border-t font-bold text-slate-800">
-                    <span>Total Operational Outflow:</span>
-                    <span>₹{totalDriverOutflow.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between pt-2 border-t text-indigo-900 font-bold">
-                    <span>Cash Advances Given to Driver:</span>
-                    <span>₹{totalRoadCashGiven.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-blue-900 font-bold">
-                    <span>Driver Wage Earned ({km.toFixed(1)} KM @ ₹{driverWageRate}/km):</span>
-                    <span>₹{driverWageAdvance.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between pt-2 border-t-2 border-slate-900 font-black text-sm bg-white p-2 rounded-lg mt-2">
-                    <span className="text-slate-900">Net Driver Settlement:</span>
-                    <span className={netDriverBalance >= 0 ? "text-emerald-700" : "text-rose-700"}>
-                      ₹{Math.abs(netDriverBalance).toFixed(2)} {netDriverBalance >= 0 ? "Refund Due from Driver" : "Payable to Driver"}
+
+                  <div className={`px-4 py-2 rounded-xl border-2 text-right shrink-0 ${
+                    isJama ? 'bg-white border-emerald-300 text-slate-900' : 'bg-rose-600 border-rose-200 text-white'
+                  }`}>
+                    <span className={`block text-[9px] font-black uppercase tracking-wider ${isJama ? 'text-gray-500' : 'text-rose-100'}`}>
+                      Net Final Settlement
+                    </span>
+                    <span className={`text-base font-black whitespace-nowrap ${isJama ? 'text-emerald-700' : 'text-white'}`}>
+                      ₹{Math.abs(netFinalSettlement).toFixed(2)} {isJama ? 'JAMA' : 'NAAM'}
+                    </span>
+                    <span className={`block text-[9px] font-bold ${isJama ? 'text-emerald-600' : 'text-rose-100'}`}>
+                      {isJama ? 'Company owes driver' : 'Driver owes company'}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <div className="hidden print:flex justify-between mt-12 pt-6 break-inside-avoid">
-                <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Driver Signature</div>
-                <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Authorized Signatory</div>
+              {/* ==================== PAGE 2+: DETAILED APPENDIX ==================== */}
+              <div className="mt-6 pt-4 border-t-2 border-dashed border-gray-300 print:mt-0 print:pt-0 print:border-none">
+                <div className="border-b-2 border-slate-900 pb-2 mb-4 flex justify-between items-end break-inside-avoid">
+                  <div>
+                    <h2 className="text-base font-black text-slate-900 uppercase">{companyName} — DETAILED LOGS &amp; APPENDIX</h2>
+                    <p className="text-[11px] font-semibold text-gray-500">Page 2+: Toll Receipts, Fuel Pump Notes &amp; Full Advance Breakdown</p>
+                  </div>
+                  <span className="text-sm font-black text-slate-900">{vehicleNo} ({driverDisplay})</span>
+                </div>
+
+                {/* 1. Detailed FASTag Toll Deductions Table */}
+                <div className="border border-emerald-200 rounded-xl overflow-hidden mb-5 bg-white">
+                  <div className="bg-emerald-50 px-3 py-2 border-b border-emerald-200 flex justify-between items-center">
+                    <span className="font-bold text-xs text-emerald-900 flex items-center gap-1.5">
+                      🚗 FASTag Toll Deductions ({sortedFastagDetails.length} Tolls Recorded)
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <span className="text-[10px] font-black text-emerald-800">Total Toll: ₹{totalActualFastag.toFixed(2)}</span>
+                      {sortedFastagDetails.length > 8 && (
+                        <button 
+                          type="button"
+                          onClick={() => setShowAllTolls(!showAllTolls)} 
+                          className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 bg-white border border-emerald-300 px-2 py-0.5 rounded cursor-pointer print:hidden transition"
+                        >
+                          {showAllTolls ? "Collapse View" : `Expand All (${sortedFastagDetails.length})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className={showAllTolls ? "max-h-96 overflow-y-auto print:max-h-none print:overflow-visible" : ""}>
+                    <table className="w-full table-fixed text-[11px] text-left">
+                      <thead className="bg-emerald-50/50 text-emerald-900 font-bold border-b text-[10px] sticky top-0 print:static">
+                        <tr>
+                          <th className="p-2 w-[22%]">Transaction Time</th>
+                          <th className="p-2 w-[20%]">Accounting Time</th>
+                          <th className="p-2 w-[30%]">{isMultiTrip ? 'Toll Plaza (Trip)' : 'Toll Plaza Name'}</th>
+                          <th className="p-2 text-right w-[14%]">Amount (₹)</th>
+                          <th className="p-2 text-right w-[14%]">Balance (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {sortedFastagDetails.map((f, i) => {
+                          const isHiddenOnScreen = !showAllTolls && i >= 8;
+                          const amtNum = parseFloat(f.amount || 0);
+                          return (
+                            <tr key={i} className={`hover:bg-emerald-50/40 transition ${isHiddenOnScreen ? 'hidden print:table-row' : ''}`}>
+                              <td className="p-2 text-slate-800 font-semibold break-words">{f.txn_time || formatDate(f.date)}</td>
+                              <td className="p-2 text-gray-500 break-words">{f.acct_time || '-'}</td>
+                              <td className="p-2 text-slate-800 font-medium break-words">
+                                {f.place || 'Toll Plaza'}
+                                {isMultiTrip && <span className="text-[10px] text-emerald-700 font-semibold ml-1">({f._tripRef})</span>}
+                              </td>
+                              <td className={`p-2 text-right font-bold whitespace-nowrap ${amtNum === 0 ? 'text-gray-400' : 'text-emerald-700'}`}>₹{amtNum.toFixed(2)}</td>
+                              <td className="p-2 text-right font-medium text-gray-600 whitespace-nowrap">{f.balance !== undefined && f.balance !== null && f.balance !== '' ? `₹${parseFloat(f.balance).toFixed(2)}` : '-'}</td>
+                            </tr>
+                          );
+                        })}
+                        {sortedFastagDetails.length === 0 && (
+                          <tr><td colSpan="5" className="p-3 text-center text-gray-400 italic">No FASTag tolls recorded</td></tr>
+                        )}
+                      </tbody>
+                      <tfoot className="bg-emerald-50 font-bold border-t border-emerald-200 text-xs">
+                        <tr>
+                          <td colSpan="3" className="p-2 text-emerald-950 uppercase">Total Actual FASTag Tolls</td>
+                          <td className="p-2 text-right text-emerald-950 font-black">₹{totalActualFastag.toFixed(2)}</td>
+                          <td></td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+
+                {/* 2. Detailed HSD / Fuel Pump Notes & Reasons */}
+                <div className="border border-amber-200 rounded-xl overflow-hidden mb-5 bg-white">
+                  <div className="bg-amber-50 px-3 py-2 border-b border-amber-200 flex justify-between items-center">
+                    <span className="font-bold text-xs text-amber-900">⛽ Detailed HSD / Fuel Pump Receipts ({dieselEntries.length})</span>
+                    <span className="text-[10px] font-black text-amber-800">{totalHsdL.toFixed(2)} L • Pump: ₹{totalHsdPumpAmt.toFixed(2)}</span>
+                  </div>
+                  <table className="w-full table-fixed text-[11px] text-left">
+                    <thead className="bg-amber-50/50 text-amber-900 font-bold border-b text-[10px]">
+                      <tr>
+                        <th className="p-2 w-[20%]">Date / Time</th>
+                        <th className="p-2 w-[22%]">Pump / City</th>
+                        <th className="p-2 w-[11%] text-right">Qty (L)</th>
+                        <th className="p-2 w-[11%] text-right">Rate</th>
+                        <th className="p-2 w-[14%] text-right">Amount (₹)</th>
+                        <th className="p-2 w-[22%]">Notes / Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {dieselEntries.map((d, i) => {
+                        const qty = parseFloat(d.liters || 0);
+                        const amt = parseFloat(d.amount || 0);
+                        const rate = qty > 0 ? amt / qty : 0;
+                        return (
+                          <tr key={i}>
+                            <td className="p-2 text-gray-700 break-words">{d.txn_time && d.txn_time !== '-' ? d.txn_time : formatRunningSheetDate(d.date)}</td>
+                            <td className="p-2 font-semibold text-slate-800 break-words">{d.place || 'Fuel Pump'}</td>
+                            <td className="p-2 text-right font-bold text-slate-800">{qty.toFixed(2)}</td>
+                            <td className="p-2 text-right text-gray-600">{rate > 0 ? `₹${rate.toFixed(2)}` : '-'}</td>
+                            <td className="p-2 text-right font-bold text-amber-800">₹{amt.toFixed(2)}</td>
+                            <td className="p-2 text-gray-600 break-words">{d.reason || d.source_file || '-'}</td>
+                          </tr>
+                        );
+                      })}
+                      {dieselEntries.length === 0 && (
+                        <tr><td colSpan="6" className="p-3 text-center text-gray-400 italic">No diesel pump logs recorded</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* 3. Detailed Advance Breakdown & Road Expense Notes (Full Source/Notes strictly on Page 2+) */}
+                {(unifiedAdvances.length > 0 || otherRoadExpenses.length > 0) && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden mb-5 bg-white">
+                    <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex justify-between items-center">
+                      <span className="font-bold text-xs text-slate-900">🧾 Detailed Advances (Omni / I-Fleet / Driver Adv) &amp; Road Expenses</span>
+                    </div>
+                    <table className="w-full table-fixed text-[11px] text-left">
+                      <thead className="bg-slate-50/70 text-slate-700 font-bold border-b text-[10px]">
+                        <tr>
+                          <th className="p-2 w-[16%]">Date</th>
+                          <th className="p-2 w-[24%]">Source / Category</th>
+                          <th className="p-2 w-[44%]">Place / Notes / Reason</th>
+                          <th className="p-2 w-[16%] text-right">Amount (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {unifiedAdvances.map((a, i) => (
+                          <tr key={`adv-${i}`}>
+                            <td className="p-2 text-gray-600">{formatRunningSheetDate(a.date)}</td>
+                            <td className="p-2 font-bold text-indigo-700">
+                              {a.sourceType}
+                              {isMultiTrip && <span className="text-[10px] text-gray-500 font-normal ml-1">({a._tripRef})</span>}
+                            </td>
+                            <td className="p-2 text-gray-700 break-words">{a.notes || '-'}</td>
+                            <td className="p-2 text-right font-bold text-indigo-800">₹{parseFloat(a.amount || 0).toFixed(2)}</td>
+                          </tr>
+                        ))}
+                        {otherRoadExpenses.map((e, i) => (
+                          <tr key={`oth-${i}`}>
+                            <td className="p-2 text-gray-600">{formatRunningSheetDate(e.date)}</td>
+                            <td className="p-2 font-bold text-slate-800">
+                              {e.category || 'Expense'}
+                              {isMultiTrip && <span className="text-[10px] text-gray-500 font-normal ml-1">({e._tripRef})</span>}
+                            </td>
+                            <td className="p-2 text-gray-700 break-words">{[e.place, e.reason].filter(Boolean).join(' - ') || '-'}</td>
+                            <td className="p-2 text-right font-bold text-slate-900">₹{parseFloat(e.amount || 0).toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* 4. 3-Role Signature Block */}
+                <div className="hidden print:flex justify-between mt-12 pt-6 break-inside-avoid">
+                  <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Driver Signature</div>
+                  <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Accountant / Manager</div>
+                  <div className="border-t border-slate-800 w-44 text-center pt-1.5 text-xs font-bold text-slate-800">Authorized Signatory</div>
+                </div>
               </div>
 
             </div>
@@ -1171,7 +1755,7 @@ function ReadOnlyReceiptModal({ isOpen, onClose, tripSummary, selectedTrips }) {
 }
 
 // --- CONSOLIDATED TRUCK-WISE RUNNING TRAVEL SHEET MODAL ---
-function TravelSheetModal({ isOpen, onClose, trips }) {
+function TravelSheetModal({ isOpen, onClose, trips, assets }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTruck, setSelectedTruck] = useState(null);
   const [selectedTripIds, setSelectedTripIds] = useState([]);
@@ -1483,6 +2067,7 @@ function TravelSheetModal({ isOpen, onClose, trips }) {
         isOpen={tripsForReceipt.length > 0} 
         onClose={() => setTripsForReceipt([])}
         selectedTrips={tripsForReceipt}
+        assetFallback={(assets || []).find(a => (a.vehicle_number || '').toUpperCase().trim() === (tripsForReceipt[0]?.vehicle_number || '').toUpperCase().trim())}
       />
     </>
   );
@@ -1504,6 +2089,7 @@ function Dashboard() {
     activeTrucks: 0, 
     availableTrucks: 0, 
     totalDrivers: 0, 
+    inactiveDrivers: 0,
     activeTrips: 0, 
     pendingPods: 0 
   });
@@ -1589,16 +2175,24 @@ function Dashboard() {
         return assets.map(a => normalizeTruckPlate(a.vehicle_number)).filter(Boolean);
       });
 
+      const activeDriversList = drivers.filter(
+        d => d?.is_active !== false && String(d?.status || 'Active').trim().toLowerCase() !== 'inactive'
+      );
+      const activeExpiringList = (Array.isArray(expiringRes.data) ? expiringRes.data : []).filter(
+        e => e?.is_active !== false && String(e?.driver_status || 'Active').trim().toLowerCase() !== 'inactive'
+      );
+
       setStats({ 
         activeTrucks: assets.filter(a => a.current_status === 'In-Transit').length, 
         availableTrucks: assets.filter(a => a.current_status === 'Available').length, 
-        totalDrivers: drivers.length, 
+        totalDrivers: activeDriversList.length, 
+        inactiveDrivers: Math.max(0, drivers.length - activeDriversList.length),
         activeTrips: activeTrips.length, 
         pendingPods: activeTrips.filter(t => t.pod_status === 'Pending' || !t.pod_status).length 
       });
       setAllTripsList(allTrips);
       setRecentTrips([...activeTrips].reverse().slice(0, 5));
-      if (Array.isArray(expiringRes.data)) setExpiringDrivers(expiringRes.data);
+      setExpiringDrivers(activeExpiringList);
     } catch (e) { 
       console.error("Dashboard fetch error:", e); 
     } finally { 
@@ -2193,7 +2787,7 @@ function Dashboard() {
 
   const kpiCards = [
     { title: "Active Trucks", value: stats.activeTrucks, subtext: `${stats.availableTrucks} Available`, icon: Truck, path: "/fleet", color: "text-blue-600", bg: "bg-blue-50" },
-    { title: "Total Drivers", value: stats.totalDrivers, subtext: "Registered Fleet", icon: Users, path: "/driver-history", color: "text-slate-600", bg: "bg-slate-100" },
+    { title: "Active Drivers", value: stats.totalDrivers, subtext: stats.inactiveDrivers > 0 ? `${stats.inactiveDrivers} Inactive` : "Active Fleet", icon: Users, path: "/driver-history", color: "text-slate-600", bg: "bg-slate-100" },
     { title: "Active Trips", value: stats.activeTrips, subtext: "Currently En Route", icon: MapPin, path: "/trips", color: "text-emerald-600", bg: "bg-emerald-50" },
     { title: "Pending PODs", value: stats.pendingPods, subtext: "Requires Action", icon: Receipt, path: "/trips", color: "text-rose-600", bg: "bg-rose-50", alert: stats.pendingPods > 0 },
   ];
@@ -2235,7 +2829,7 @@ function Dashboard() {
             </div>
             <div>
               <h4 className="font-bold text-rose-900 text-sm">Driver License Warning</h4>
-              <p className="text-xs text-rose-700">{expiringDrivers.length} driver(s) have licenses expiring soon.</p>
+              <p className="text-xs text-rose-700">{expiringDrivers.length} active driver(s) have licenses expiring soon.</p>
             </div>
           </div>
           <button onClick={() => navigate('/driver-history', { state: { filterExpiring: true } })} className="bg-rose-600 text-white text-xs px-4 py-2 rounded-lg font-semibold hover:bg-rose-700 transition shadow-sm cursor-pointer">
@@ -2301,7 +2895,7 @@ function Dashboard() {
       </div>
 
       <MultiOptionReconcileModal isOpen={showReconcileModal} onClose={() => setShowReconcileModal(false)} onSyncComplete={fetchDashboardData} />
-      <TravelSheetModal isOpen={showTravelSheetModal} onClose={() => setShowTravelSheetModal(false)} trips={allTripsList} />
+      <TravelSheetModal isOpen={showTravelSheetModal} onClose={() => setShowTravelSheetModal(false)} trips={allTripsList} assets={allAssets} />
 
       {/* EXPORT REPORT MODAL WITH 20-COL ORANGE AND 22-COL BLUE LAYOUTS */}
       {showExportModal && (

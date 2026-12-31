@@ -5,6 +5,76 @@ import { Truck, Search, PlusCircle, Trash2, Edit, X, History, Filter, FileSpread
 
 const API_BASE = import.meta.env.VITE_API_URL;
 
+const COMP_TYPE_OPTIONS = [
+  {
+    value: 'KM_4_5',
+    shortTitle: 'Type 1: Car',
+    label: '4.5/km • 5.5 Mileage (₹3.5 Adv + ₹1.0 Rem)',
+    desc: 'Auto: ₹4.5/km, 5.5 km/L mileage, ₹0 salary',
+    activeClass: 'border-blue-600 bg-blue-50/70 text-blue-900 shadow-sm'
+  },
+  {
+    value: 'KM_22_25',
+    shortTitle: 'Type 2: Truck',
+    label: '22.25/km • No Mileage',
+    desc: 'Auto: ₹22.25/km, No Mileage Check, ₹0 salary',
+    activeClass: 'border-amber-600 bg-amber-50/70 text-amber-900 shadow-sm'
+  },
+  {
+    value: 'SALARY',
+    shortTitle: 'Type 3: Salary Based',
+    label: 'Salary Based (Manual Amount)',
+    desc: '₹0/km • Manual salary & optional mileage',
+    activeClass: 'border-purple-600 bg-purple-50/70 text-purple-900 shadow-sm'
+  },
+  {
+    value: 'CUSTOM',
+    shortTitle: 'Custom',
+    label: 'Custom / Manual',
+    desc: 'Custom Per KM Rate, Mileage & Salary',
+    activeClass: 'border-slate-700 bg-slate-100 text-slate-900 shadow-sm'
+  }
+];
+
+function normalizeAssetCompForEdit(asset) {
+  const ct = String(asset?.compensation_type || '').trim();
+  if (ct === 'KM_4_5' || ct === 'KM_22_25' || ct === 'SALARY' || ct === 'CUSTOM') return ct;
+  if (ct === 'Salary Based') return 'SALARY';
+  const rate = parseFloat(asset?.per_km_rate || 0);
+  const mile = parseFloat(asset?.mileage || 0);
+  if (Math.abs(rate - 22.25) < 0.01 && mile === 0) return 'KM_22_25';
+  if ((!rate && !mile) || (Math.abs(rate - 4.5) < 0.01 && (!mile || Math.abs(mile - 5.5) < 0.01))) return 'KM_4_5';
+  return 'CUSTOM';
+}
+
+function getAssetCategoryBadge(asset) {
+  const ct = String(asset?.compensation_type || '').trim();
+  if (ct === 'KM_22_25') {
+    return {
+      text: 'Type 2 • ₹22.25/km',
+      cls: 'bg-amber-100 text-amber-800 border border-amber-200'
+    };
+  }
+  if (ct === 'SALARY' || ct === 'Salary Based') {
+    const sal = parseFloat(asset?.fixed_salary || 0);
+    return {
+      text: sal > 0 ? `Type 3 • Salary ₹${sal.toLocaleString('en-IN')}/mo` : 'Type 3 • Manual Salary',
+      cls: 'bg-purple-100 text-purple-800 border border-purple-200'
+    };
+  }
+  if (ct === 'CUSTOM') {
+    return {
+      text: 'Custom',
+      cls: 'bg-slate-100 text-slate-700 border border-slate-300'
+    };
+  }
+  // KM_4_5 or legacy 'KM Based'
+  return {
+    text: 'Type 1 • ₹4.5/km',
+    cls: 'bg-blue-100 text-blue-800 border border-blue-200'
+  };
+}
+
 function FleetRegistry() {
   const [assets, setAssets] = useState([]);
   const [drivers, setDrivers] = useState([]);
@@ -21,10 +91,10 @@ function FleetRegistry() {
   const [formData, setFormData] = useState({
     vehicle_number: '',
     driver_name: '',
-    compensation_type: 'KM Based',
+    compensation_type: 'KM_4_5',
     mileage: '5.5',
-    per_km_rate: '',
-    fixed_salary: '',
+    per_km_rate: '4.5',
+    fixed_salary: '0',
     current_status: 'Available'
   });
 
@@ -59,7 +129,25 @@ function FleetRegistry() {
   const resetTruckForm = () => {
     setEditingAsset(null);
     setShowForm(false);
-    setFormData({ vehicle_number: '', driver_name: '', compensation_type: 'KM Based', mileage: '5.5', per_km_rate: '', fixed_salary: '', current_status: 'Available' });
+    setFormData({ vehicle_number: '', driver_name: '', compensation_type: 'KM_4_5', mileage: '5.5', per_km_rate: '4.5', fixed_salary: '0', current_status: 'Available' });
+  };
+
+  const handleCompTypeChange = (newType) => {
+    if (newType === 'KM_4_5') {
+      setFormData(prev => ({ ...prev, compensation_type: 'KM_4_5', per_km_rate: '4.5', mileage: '5.5', fixed_salary: '0' }));
+    } else if (newType === 'KM_22_25') {
+      setFormData(prev => ({ ...prev, compensation_type: 'KM_22_25', per_km_rate: '22.25', mileage: '0', fixed_salary: '0' }));
+    } else if (newType === 'SALARY') {
+      setFormData(prev => ({
+        ...prev,
+        compensation_type: 'SALARY',
+        per_km_rate: '0',
+        mileage: prev.compensation_type === 'KM_4_5' ? '0' : (prev.mileage || '0'),
+        fixed_salary: prev.fixed_salary === '0' ? '' : (prev.fixed_salary ?? '')
+      }));
+    } else {
+      setFormData(prev => ({ ...prev, compensation_type: 'CUSTOM' }));
+    }
   };
 
   const handleSaveTruck = async () => {
@@ -68,24 +156,19 @@ function FleetRegistry() {
       return;
     }
 
-    if (formData.compensation_type === 'Salary Based' && !formData.fixed_salary) {
-      alert("Please enter the fixed salary amount!");
-      return;
-    }
-
-    if (formData.compensation_type === 'KM Based' && !formData.per_km_rate) {
-      alert("Please enter the KM/Rate!");
-      return;
-    }
+    const ct = formData.compensation_type;
+    const finalRate = ct === 'KM_4_5' ? 4.5 : ct === 'KM_22_25' ? 22.25 : ct === 'SALARY' ? 0 : (Number(formData.per_km_rate) || 0);
+    const finalMileage = ct === 'KM_4_5' ? 5.5 : ct === 'KM_22_25' ? 0 : (Number(formData.mileage) || 0);
+    const finalSalary = (ct === 'KM_4_5' || ct === 'KM_22_25') ? 0 : (Number(formData.fixed_salary) || 0);
 
     try {
       if (editingAsset) {
         await axios.put(`${API_BASE}/assets/${encodeURIComponent(editingAsset.vehicle_number)}`, {
           driver_name: formData.driver_name,
-          compensation_type: formData.compensation_type,
-          mileage: Number(formData.mileage) || 0,
-          per_km_rate: Number(formData.per_km_rate) || 0,
-          fixed_salary: Number(formData.fixed_salary) || 0,
+          compensation_type: ct,
+          mileage: finalMileage,
+          per_km_rate: finalRate,
+          fixed_salary: finalSalary,
           current_status: formData.current_status,
         });
         alert("Truck updated successfully!");
@@ -93,10 +176,10 @@ function FleetRegistry() {
         const data = new FormData();
         data.append("vehicle_number", formData.vehicle_number);
         data.append("driver_name", formData.driver_name);
-        data.append("compensation_type", formData.compensation_type);
-        data.append("mileage", formData.mileage || 0);
-        data.append("per_km_rate", formData.per_km_rate || 0);
-        data.append("fixed_salary", formData.fixed_salary || 0);
+        data.append("compensation_type", ct);
+        data.append("mileage", finalMileage);
+        data.append("per_km_rate", finalRate);
+        data.append("fixed_salary", finalSalary);
         await axios.post(`${API_BASE}/assets`, data);
         alert("Truck added successfully!");
       }
@@ -110,16 +193,18 @@ function FleetRegistry() {
 
   const startEditingAsset = (asset) => {
     setEditingAsset(asset);
+    const mappedType = normalizeAssetCompForEdit(asset);
     setFormData({
       vehicle_number: asset.vehicle_number || '',
       driver_name: asset.driver_name || '',
-      compensation_type: asset.compensation_type || 'KM Based',
-      mileage: asset.mileage ?? '5.5',
-      per_km_rate: asset.per_km_rate ?? '',
-      fixed_salary: asset.fixed_salary ?? '',
+      compensation_type: mappedType,
+      mileage: mappedType === 'KM_4_5' ? '5.5' : mappedType === 'KM_22_25' ? '0' : String(asset.mileage ?? '0'),
+      per_km_rate: mappedType === 'KM_4_5' ? '4.5' : mappedType === 'KM_22_25' ? '22.25' : mappedType === 'SALARY' ? '0' : String(asset.per_km_rate ?? ''),
+      fixed_salary: (mappedType === 'KM_4_5' || mappedType === 'KM_22_25') ? '0' : String(asset.fixed_salary ?? ''),
       current_status: asset.current_status || 'Available',
     });
     setShowForm(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const openTruckHistory = async (vehicleNumber) => {
@@ -247,87 +332,204 @@ function FleetRegistry() {
 
       {/* ADD / EDIT FORM */}
       {showForm && (
-          <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 animate-in fade-in slide-in-from-top-4 duration-300">
-              <input 
-                className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100 uppercase" 
-                placeholder="Vehicle No (e.g., RJ14GB1234) *" 
-                value={formData.vehicle_number} 
-                disabled={Boolean(editingAsset)}
-                onChange={e => setFormData({...formData, vehicle_number: e.target.value})} 
-              />
-              
-              <input 
-                className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
-                list="driver-names" 
-                placeholder="Assign Driver *" 
-                value={formData.driver_name} 
-                onChange={e => setFormData({...formData, driver_name: e.target.value})} 
-              />
-              <datalist id="driver-names">
-                {drivers.map(driver => <option key={driver.driver_id} value={driver.name} />)}
-              </datalist>
-
-              {/* COMPENSATION TYPE SELECTOR */}
-              <select 
-                className="border p-3 rounded-lg text-sm bg-white outline-none font-medium cursor-pointer"
-                value={formData.compensation_type}
-                onChange={e => setFormData({...formData, compensation_type: e.target.value})}
-              >
-                <option value="KM Based">KM Based</option>
-                <option value="Salary Based">Salary Based</option>
-              </select>
-
-              {/* CONDITIONAL INPUTS BASED ON COMPENSATION TYPE */}
-              {formData.compensation_type === 'Salary Based' ? (
-                <input 
-                  className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100 font-bold text-emerald-700" 
-                  type="number" 
-                  placeholder="Fixed Salary Amount (₹) *" 
-                  value={formData.fixed_salary} 
-                  onChange={e => setFormData({...formData, fixed_salary: e.target.value})} 
-                />
-              ) : (
-                <>
-                  <input 
-                    className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
-                    type="number" 
-                    step="0.1"
-                    placeholder="Mileage (e.g., 5.5)" 
-                    value={formData.mileage} 
-                    onChange={e => setFormData({...formData, mileage: e.target.value})} 
-                  />
-                  <input 
-                    className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
-                    type="number" 
-                    placeholder="Rate / KM (₹) *" 
-                    value={formData.per_km_rate} 
-                    onChange={e => setFormData({...formData, per_km_rate: e.target.value})} 
-                  />
-                </>
-              )}
-              
-              <input 
-                className="border p-3 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
-                list="asset-statuses" 
-                placeholder="Current Status" 
-                value={formData.current_status} 
-                onChange={e => setFormData({...formData, current_status: e.target.value})} 
-              />
-              <datalist id="asset-statuses">
-                <option value="Available" />
-                <option value="In-Transit" />
-                <option value="Maintenance" />
-              </datalist>
-
-              <div className="flex gap-2 lg:col-span-2">
-                  <button onClick={handleSaveTruck} className="flex-1 bg-blue-600 text-white rounded-lg font-bold shadow-sm hover:bg-blue-700 transition cursor-pointer py-3">
-                      {editingAsset ? 'Update Truck' : 'Save Truck'}
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 space-y-4 animate-in fade-in slide-in-from-top-4 duration-300">
+              <div className="flex items-center justify-between border-b pb-3">
+                  <h3 className="font-bold text-base text-slate-800">
+                      {editingAsset ? `Edit Vehicle Profile: ${editingAsset.vehicle_number}` : 'Register New Vehicle'}
+                  </h3>
+                  <button type="button" onClick={resetTruckForm} className="text-xs font-semibold text-gray-500 hover:text-gray-700 flex items-center gap-1 cursor-pointer">
+                      <X className="h-4 w-4" /> Close
                   </button>
-                  {editingAsset && (
-                      <button onClick={resetTruckForm} className="px-6 border border-gray-200 rounded-lg font-bold text-gray-600 hover:bg-gray-100 transition cursor-pointer">
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-1">Vehicle Number *</label>
+                      <input 
+                        className="w-full border p-2.5 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100 uppercase disabled:opacity-60" 
+                        placeholder="e.g., RJ14GB1234" 
+                        value={formData.vehicle_number} 
+                        disabled={Boolean(editingAsset)}
+                        onChange={e => setFormData({...formData, vehicle_number: e.target.value})} 
+                      />
+                  </div>
+                  
+                  <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-1">Assigned Driver *</label>
+                      <input 
+                        className="w-full border p-2.5 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
+                        list="driver-names" 
+                        placeholder="Select or type driver name" 
+                        value={formData.driver_name} 
+                        onChange={e => setFormData({...formData, driver_name: e.target.value})} 
+                      />
+                      <datalist id="driver-names">
+                        {drivers
+                          .filter(d => d?.is_active !== false && String(d?.status || 'Active').trim().toLowerCase() !== 'inactive')
+                          .map(driver => <option key={driver.driver_id} value={driver.name} />)}
+                      </datalist>
+                  </div>
+
+                  <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-1">Current Status</label>
+                      <input 
+                        className="w-full border p-2.5 rounded-lg text-sm bg-gray-50 outline-none focus:ring-2 focus:ring-slate-100" 
+                        list="asset-statuses" 
+                        placeholder="Current Status" 
+                        value={formData.current_status} 
+                        onChange={e => setFormData({...formData, current_status: e.target.value})} 
+                      />
+                      <datalist id="asset-statuses">
+                        <option value="Available" />
+                        <option value="In-Transit" />
+                        <option value="Maintenance" />
+                      </datalist>
+                  </div>
+              </div>
+
+              {/* 4 VEHICLE CATEGORY PRESET OPTIONS */}
+              <div>
+                  <label className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
+                      Vehicle Running Sheet Preset / Compensation Model
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      {COMP_TYPE_OPTIONS.map((opt) => {
+                          const isSelected = formData.compensation_type === opt.value;
+                          return (
+                              <label
+                                key={opt.value}
+                                className={`flex flex-col p-3 rounded-xl border-2 cursor-pointer transition ${
+                                  isSelected ? opt.activeClass : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                }`}
+                              >
+                                  <div className="flex items-center gap-2 mb-1">
+                                      <input
+                                        type="radio"
+                                        name="fleetCompType"
+                                        value={opt.value}
+                                        checked={isSelected}
+                                        onChange={() => handleCompTypeChange(opt.value)}
+                                        className="cursor-pointer"
+                                      />
+                                      <span className="font-bold text-xs">{opt.label}</span>
+                                  </div>
+                                  <span className="text-[11px] opacity-80 pl-5">{opt.desc}</span>
+                              </label>
+                          );
+                      })}
+                  </div>
+              </div>
+
+              {/* CONDITIONAL / LOCKED FIELDS BASED ON SELECTION */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end bg-slate-50 border border-slate-200 rounded-xl p-4">
+                  {formData.compensation_type === 'KM_4_5' && (
+                      <>
+                          <div>
+                              <label className="block text-[11px] font-bold text-blue-800 mb-1">Per KM Rate (Preset)</label>
+                              <input className="w-full border border-blue-200 p-2.5 rounded-lg text-sm bg-blue-50/70 font-bold text-blue-900" value="₹4.5 / km" disabled />
+                          </div>
+                          <div>
+                              <label className="block text-[11px] font-bold text-blue-800 mb-1">Mileage Benchmark (Preset)</label>
+                              <input className="w-full border border-blue-200 p-2.5 rounded-lg text-sm bg-blue-50/70 font-bold text-blue-900" value="5.5 km/L" disabled />
+                          </div>
+                          <div>
+                              <span className="inline-block text-xs font-bold text-blue-700 bg-blue-100 border border-blue-200 px-3 py-2 rounded-lg">
+                                  Split: ₹3.5 Adv + ₹1.0 Rem
+                              </span>
+                          </div>
+                      </>
+                  )}
+
+                  {formData.compensation_type === 'KM_22_25' && (
+                      <>
+                          <div>
+                              <label className="block text-[11px] font-bold text-amber-800 mb-1">Per KM Rate (Preset)</label>
+                              <input className="w-full border border-amber-200 p-2.5 rounded-lg text-sm bg-amber-50/70 font-bold text-amber-900" value="₹22.25 / km" disabled />
+                          </div>
+                          <div className="md:col-span-2">
+                              <span className="inline-block text-xs font-bold text-amber-800 bg-amber-100 border border-amber-200 px-3 py-2 rounded-lg">
+                                  No Mileage Check (Mileage Disabled)
+                              </span>
+                          </div>
+                      </>
+                  )}
+
+                  {formData.compensation_type === 'SALARY' && (
+                      <>
+                          <div>
+                              <label className="block text-[11px] font-bold text-purple-800 mb-1">Manual Monthly Salary (₹)</label>
+                              <input 
+                                className="w-full border border-purple-300 p-2.5 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-purple-200 font-bold text-purple-900" 
+                                type="number" 
+                                placeholder="Optional (e.g., 18000 or leave 0)" 
+                                value={formData.fixed_salary} 
+                                onChange={e => setFormData({...formData, fixed_salary: e.target.value})} 
+                              />
+                          </div>
+                          <div>
+                              <label className="block text-[11px] font-bold text-purple-800 mb-1">Optional Mileage (km/L)</label>
+                              <input 
+                                className="w-full border border-purple-200 p-2.5 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-purple-200" 
+                                type="number" 
+                                step="0.05"
+                                placeholder="Optional (e.g., 4.75 or 0)" 
+                                value={formData.mileage} 
+                                onChange={e => setFormData({...formData, mileage: e.target.value})} 
+                              />
+                          </div>
+                          <div>
+                              <span className="inline-block text-[11px] font-semibold text-purple-700 bg-purple-100 border border-purple-200 px-3 py-2 rounded-lg">
+                                  Salary can also be entered in Running Sheet
+                              </span>
+                          </div>
+                      </>
+                  )}
+
+                  {formData.compensation_type === 'CUSTOM' && (
+                      <>
+                          <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">Per KM Rate (₹)</label>
+                              <input 
+                                className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-slate-200" 
+                                type="number" 
+                                step="0.05"
+                                placeholder="Rate / KM (₹)" 
+                                value={formData.per_km_rate} 
+                                onChange={e => setFormData({...formData, per_km_rate: e.target.value})} 
+                              />
+                          </div>
+                          <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">Mileage (km/L)</label>
+                              <input 
+                                className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-slate-200" 
+                                type="number" 
+                                step="0.05"
+                                placeholder="Mileage (e.g., 5.5)" 
+                                value={formData.mileage} 
+                                onChange={e => setFormData({...formData, mileage: e.target.value})} 
+                              />
+                          </div>
+                          <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">Fixed Salary (₹)</label>
+                              <input 
+                                className="w-full border border-gray-300 p-2.5 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-slate-200" 
+                                type="number" 
+                                placeholder="Fixed Salary (₹)" 
+                                value={formData.fixed_salary} 
+                                onChange={e => setFormData({...formData, fixed_salary: e.target.value})} 
+                              />
+                          </div>
+                      </>
+                  )}
+
+                  <div className="flex gap-2 md:col-start-4">
+                      <button onClick={handleSaveTruck} className="flex-1 bg-blue-600 text-white rounded-lg font-bold shadow-sm hover:bg-blue-700 transition cursor-pointer py-2.5 px-4 text-sm">
+                          {editingAsset ? 'Update Truck' : 'Save Truck'}
+                      </button>
+                      <button type="button" onClick={resetTruckForm} className="px-4 border border-gray-300 bg-white rounded-lg font-bold text-gray-600 hover:bg-gray-100 transition cursor-pointer text-sm">
                           Cancel
                       </button>
-                  )}
+                  </div>
               </div>
           </div>
       )}
@@ -342,7 +544,7 @@ function FleetRegistry() {
               <tr>
                 <th className="p-4">Vehicle Number</th>
                 <th className="p-4">Assigned Driver</th>
-                <th className="p-4">Compensation Model</th>
+                <th className="p-4">Running Sheet Category</th>
                 <th className="p-4">Mileage</th>
                 <th className="p-4">Rate / Salary</th>
                 <th className="p-4">Status</th>
@@ -350,7 +552,13 @@ function FleetRegistry() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {filteredAssets.map(asset => (
+              {filteredAssets.map(asset => {
+                const badge = getAssetCategoryBadge(asset);
+                const ct = String(asset.compensation_type || '').trim();
+                const isSalary = ct === 'SALARY' || ct === 'Salary Based';
+                const isNoMileage = ct === 'KM_22_25';
+                const displayRate = ct === 'KM_4_5' || ct === 'KM Based' || !ct ? (asset.per_km_rate || 4.5) : ct === 'KM_22_25' ? 22.25 : (asset.per_km_rate || 0);
+                return (
                 <tr key={asset.vehicle_number} className="hover:bg-gray-50 transition group">
                   <td className="p-4">
                       {/* Clickable Hyperlink for Truck Number */}
@@ -363,13 +571,19 @@ function FleetRegistry() {
                   </td>
                   <td className="p-4 text-gray-700 font-medium uppercase">{asset.driver_name || <span className="text-gray-400 italic normal-case">Unassigned</span>}</td>
                   <td className="p-4">
-                    <span className={`px-2.5 py-1 rounded-md text-xs font-semibold ${asset.compensation_type === 'Salary Based' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'}`}>
-                      {asset.compensation_type || 'KM Based'}
+                    <span className={`px-2.5 py-1 rounded-md text-xs font-bold ${badge.cls}`}>
+                      {badge.text}
                     </span>
                   </td>
-                  <td className="p-4 font-semibold text-gray-700">{asset.mileage ? `${asset.mileage} km/l` : '-'}</td>
+                  <td className="p-4 font-semibold text-gray-700">
+                    {isNoMileage ? (
+                      <span className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">No Mileage Check</span>
+                    ) : asset.mileage ? `${asset.mileage} km/l` : '-'}
+                  </td>
                   <td className="p-4 font-bold text-emerald-600">
-                    {asset.compensation_type === 'Salary Based' ? `₹${asset.fixed_salary || 0} / mo` : `₹${asset.per_km_rate || 0} / km`}
+                    {isSalary
+                      ? (parseFloat(asset.fixed_salary || 0) > 0 ? `₹${Number(asset.fixed_salary).toLocaleString('en-IN')} / mo` : 'Manual in Sheet')
+                      : `₹${displayRate} / km`}
                   </td>
                   <td className="p-4">
                     <span className={`px-3 py-1 rounded-full text-xs font-semibold ${asset.current_status === 'Available' ? 'bg-green-100 text-green-700' : asset.current_status === 'In-Transit' ? 'bg-blue-100 text-blue-700' : 'bg-gray-100 text-gray-700'}`}>
@@ -392,7 +606,8 @@ function FleetRegistry() {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {!filteredAssets.length && (
                 <tr>
                   <td className="p-10 text-center text-gray-500" colSpan="7">No trucks found matching your search.</td>

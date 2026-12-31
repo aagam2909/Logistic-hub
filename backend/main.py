@@ -195,14 +195,29 @@ class DriverCreate(BaseModel):
     aadhaar_number: Optional[str] = None
     mobile_number: Optional[str] = None
     dl_expiry_date: Optional[date] = None
+    is_active: Optional[bool] = True
+    status: Optional[str] = 'Active'
+    status_note: Optional[str] = ''
 
-class DriverUpdate(DriverCreate): pass
+class DriverUpdate(BaseModel):
+    name: str
+    dl_number: str
+    aadhaar_number: Optional[str] = None
+    mobile_number: Optional[str] = None
+    dl_expiry_date: Optional[date] = None
+    is_active: Optional[bool] = None
+    status: Optional[str] = None
+    status_note: Optional[str] = None
+
+class DriverStatusUpdate(BaseModel):
+    is_active: bool
+    status_note: Optional[str] = None
 
 class AssetUpdate(BaseModel):
     driver_name: str
-    per_km_rate: float
-    current_status: str
-    compensation_type: Optional[str] = 'KM Based'
+    per_km_rate: Optional[float] = 0.0
+    current_status: Optional[str] = 'Available'
+    compensation_type: Optional[str] = 'KM_4_5'
     mileage: Optional[float] = 0.0
     fixed_salary: Optional[float] = 0.0
 
@@ -654,6 +669,17 @@ def get_bulk_fuel_active():
     return results
 
 # --- ASSETS (FLEET) ---
+def _normalize_asset_compensation(comp_type: Optional[str], per_km_rate: Optional[float], mileage: Optional[float], fixed_salary: Optional[float]):
+    ct = (comp_type or 'KM_4_5').strip()
+    if ct == 'KM_4_5':
+        return ct, 4.5, 5.5, 0.0
+    if ct == 'KM_22_25':
+        return ct, 22.25, 0.0, 0.0
+    if ct == 'SALARY':
+        return ct, 0.0, safe_float(mileage), safe_float(fixed_salary)
+    return ct, safe_float(per_km_rate), safe_float(mileage), safe_float(fixed_salary)
+
+
 @app.get("/assets")
 def get_all_assets():
     conn = get_db_connection(); cursor = conn.cursor()
@@ -667,31 +693,33 @@ async def create_asset(
     request: Request,
     vehicle_number: str = Form(...), 
     driver_name: str = Form(...), 
-    per_km_rate: float = Form(...), 
-    compensation_type: str = Form('KM Based'), 
+    per_km_rate: float = Form(0.0), 
+    compensation_type: str = Form('KM_4_5'), 
     mileage: float = Form(0.0), 
     fixed_salary: float = Form(0.0)
 ):
     current_user = get_current_user(request)
+    ct, rate_v, mile_v, sal_v = _normalize_asset_compensation(compensation_type, per_km_rate, mileage, fixed_salary)
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO assets (vehicle_number, driver_name, per_km_rate, current_status, compensation_type, mileage, fixed_salary) VALUES (%s, %s, %s, 'Available', %s, %s, %s);", 
-        (vehicle_number.upper().strip(), driver_name, per_km_rate, compensation_type, mileage, fixed_salary)
+        (vehicle_number.upper().strip(), driver_name, rate_v, ct, mile_v, sal_v)
     )
     try:
-        cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Asset Created", f"Added truck {vehicle_number.upper().strip()} assigned to {driver_name}", current_user))
+        cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Asset Created", f"Added truck {vehicle_number.upper().strip()} ({ct}) assigned to {driver_name}", current_user))
     except Exception:
-        cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Asset Created", f"Added truck {vehicle_number.upper().strip()} assigned to {driver_name}"))
+        cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Asset Created", f"Added truck {vehicle_number.upper().strip()} ({ct}) assigned to {driver_name}"))
     conn.commit(); cursor.close(); conn.close()
     return {"status": "Success"}
 
 @app.put("/assets/{vehicle_no}")
 def update_asset(vehicle_no: str, asset: AssetUpdate, request: Request):
     current_user = get_current_user(request)
+    ct, rate_v, mile_v, sal_v = _normalize_asset_compensation(asset.compensation_type, asset.per_km_rate, asset.mileage, asset.fixed_salary)
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute(
         "UPDATE assets SET driver_name = %s, per_km_rate = %s, current_status = %s, compensation_type = %s, mileage = %s, fixed_salary = %s WHERE vehicle_number = %s RETURNING vehicle_number;", 
-        (asset.driver_name, asset.per_km_rate, asset.current_status, asset.compensation_type, asset.mileage, asset.fixed_salary, vehicle_no.upper().strip())
+        (asset.driver_name, rate_v, asset.current_status or 'Available', ct, mile_v, sal_v, vehicle_no.upper().strip())
     )
     updated = cursor.fetchone()
     if not updated: 
@@ -954,7 +982,7 @@ def get_active_trips():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary,
                    f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                    f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                    f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
@@ -1027,7 +1055,7 @@ def get_trip_history():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary,
                    f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                    f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                    f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
@@ -1071,7 +1099,7 @@ def get_all_trips():
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM (
-            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.mileage,
+            SELECT DISTINCT ON (t.trip_id) t.*, a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary,
                    f.total_km, f.freight_amount, f.balance_payment, f.pod_status AS finance_pod_status,
                    f.advance_details, f.fastag_details, f.driver_hisaab_entries, f.driver_advance, f.driver_remaining, f.driver_total,
                    f.driver_paid, f.driver_payment_date,
@@ -1187,6 +1215,49 @@ def ensure_tracking_columns():
         cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_status VARCHAR(50) DEFAULT 'RUNNING';")
         cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS yesterday_km VARCHAR(50);")
         cursor.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS tracking_reason TEXT;")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS driver_hisaab_ledger (
+                id SERIAL PRIMARY KEY,
+                driver_name VARCHAR(120) NOT NULL,
+                vehicle_number VARCHAR(32),
+                entry_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                entry_type VARCHAR(30) NOT NULL,
+                direction VARCHAR(10) NOT NULL,
+                amount NUMERIC(12, 2) NOT NULL DEFAULT 0.0,
+                signed_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.0,
+                trip_ids TEXT,
+                reference_label VARCHAR(255),
+                notes TEXT,
+                is_normalized BOOLEAN NOT NULL DEFAULT FALSE,
+                normalized_at TIMESTAMP,
+                normalized_by VARCHAR(100),
+                created_by VARCHAR(100) DEFAULT 'System',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        for alter_stmt in (
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS running_sheet_type VARCHAR(20);",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS final_km NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS hsd_liters NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS hsd_pump_amount NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS driver_fuel_rate NUMERIC(10, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS driver_fuel_amount NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS fastag_total NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS total_adv_paid NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS others_misc_total NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS mileage_bonus NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS trip_salary NUMERIC(12, 2) DEFAULT 0.0;",
+            "ALTER TABLE driver_hisaab_ledger ADD COLUMN IF NOT EXISTS calculation_snapshot TEXT;",
+        ):
+            cursor.execute(alter_stmt)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_driver_hisaab_ledger_driver ON driver_hisaab_ledger (driver_name);")
+        for drv_alter_stmt in (
+            "ALTER TABLE drivers ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;",
+            "ALTER TABLE drivers ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'Active';",
+            "ALTER TABLE drivers ADD COLUMN IF NOT EXISTS status_note TEXT DEFAULT '';",
+            "ALTER TABLE drivers ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMP;",
+        ):
+            cursor.execute(drv_alter_stmt)
         conn.commit()
         cursor.close()
         conn.close()
@@ -1259,7 +1330,7 @@ def get_trip_details(trip_id: int):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, a.mileage,
+        SELECT t.*, a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary,
                f.freight_amount, f.adv_amt, f.balance_payment, f.total_km, 
                f.diesel_liters_needed, f.fastag_estimate, f.driver_advance, 
                f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date,
@@ -1278,6 +1349,36 @@ def get_trip_details(trip_id: int):
         conn.close()
         raise HTTPException(status_code=404, detail="Trip not found")
     res = dict(zip([d[0] for d in cursor.description], row))
+
+    card_advances = []
+    try:
+        cursor.execute("""
+            SELECT id, transaction_date, employee_name, transaction_type, amount,
+                   vehicle_number, trip_id, expense_category, recipient_name, raw_notes, source_file
+            FROM employee_ledger
+            WHERE trip_id = %s
+              AND (
+                  UPPER(COALESCE(source_file, '')) IN ('OMNI', 'I_FLEET', 'I-FLEET', 'IFLEET')
+                  OR UPPER(COALESCE(source_file, '')) LIKE '%%OMNI%%'
+                  OR UPPER(COALESCE(source_file, '')) LIKE '%%FLEET%%'
+              )
+              AND UPPER(COALESCE(transaction_type, '')) = 'DISBURSED'
+            ORDER BY transaction_date ASC, id ASC;
+        """, (trip_id,))
+        l_cols = [d[0] for d in cursor.description]
+        for l_row in cursor.fetchall():
+            item = dict(zip(l_cols, l_row))
+            if item.get("transaction_date") is not None:
+                item["transaction_date"] = str(item["transaction_date"])[:10]
+            item["amount"] = safe_float(item.get("amount"))
+            card_advances.append(item)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    res['card_advances'] = card_advances
+
     cursor.close()
     conn.close()
     
@@ -1467,24 +1568,62 @@ def get_party_list():
     cursor.execute("SELECT name FROM parties UNION SELECT DISTINCT party_name FROM trips WHERE party_name IS NOT NULL;")
     res = [row[0] for row in cursor.fetchall()]; cursor.close(); conn.close(); return res
 
+def _normalize_driver_row(drv: dict) -> dict:
+    raw_active = drv.get("is_active")
+    raw_status = str(drv.get("status") or "").strip()
+    is_active = (raw_active is not False) and (raw_status.lower() != "inactive")
+    drv["is_active"] = bool(is_active)
+    drv["status"] = "Active" if is_active else "Inactive"
+    drv["status_note"] = drv.get("status_note") or ""
+    return drv
+
 @app.get("/drivers")
-def get_all_drivers():
+def get_all_drivers(active_only: bool = False):
     conn = get_db_connection(); cursor = conn.cursor()
-    cursor.execute("SELECT * FROM drivers;")
-    res = [dict(zip([d[0] for d in cursor.description], row)) for row in cursor.fetchall()]
+    if active_only:
+        cursor.execute("""
+            SELECT * FROM drivers
+            WHERE COALESCE(is_active, TRUE) = TRUE
+              AND LOWER(COALESCE(status, 'Active')) != 'inactive'
+            ORDER BY name ASC, driver_id ASC;
+        """)
+    else:
+        cursor.execute("""
+            SELECT * FROM drivers
+            ORDER BY COALESCE(is_active, TRUE) DESC, name ASC, driver_id ASC;
+        """)
+    cols = [d[0] for d in cursor.description]
+    res = [_normalize_driver_row(dict(zip(cols, row))) for row in cursor.fetchall()]
     cursor.close(); conn.close()
     return res
 
 @app.post("/drivers")
 def add_driver(driver: DriverCreate, request: Request):
     current_user = get_current_user(request)
+    is_active = True if driver.is_active is None else bool(driver.is_active)
+    if str(driver.status or "").strip().lower() == "inactive":
+        is_active = False
+    status_label = "Active" if is_active else "Inactive"
+    status_note = (driver.status_note or "").strip()
     conn = get_db_connection(); cursor = conn.cursor()
     try:
-        cursor.execute("INSERT INTO drivers (name, dl_number, aadhaar_number, mobile_number, dl_expiry_date) VALUES (%s, %s, %s, %s, %s);", (driver.name, driver.dl_number, driver.aadhaar_number, driver.mobile_number, driver.dl_expiry_date))
+        cursor.execute(
+            """
+            INSERT INTO drivers (name, dl_number, aadhaar_number, mobile_number, dl_expiry_date, is_active, status, status_note, status_updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+            """,
+            (driver.name, driver.dl_number, driver.aadhaar_number, driver.mobile_number, driver.dl_expiry_date, is_active, status_label, status_note)
+        )
+        cursor.execute("SAVEPOINT log_sp")
         try:
-            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Driver Registered", f"Added driver {driver.name}", current_user))
+            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Driver Registered", f"Added driver {driver.name} ({status_label})", current_user))
+            cursor.execute("RELEASE SAVEPOINT log_sp")
         except Exception:
-            cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Driver Registered", f"Added driver {driver.name}"))
+            cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
+            try:
+                cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Driver Registered", f"Added driver {driver.name} ({status_label})"))
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
         conn.commit(); return {"status": "Success"}
     except errors.UniqueViolation:
         conn.rollback(); raise HTTPException(status_code=400, detail="Driver with this identifier already registered.")
@@ -1496,49 +1635,152 @@ def update_driver(driver_id: int, driver: DriverUpdate, request: Request):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
+        status_param = None
+        active_param = driver.is_active
+        if driver.is_active is not None:
+            status_param = "Active" if driver.is_active else "Inactive"
+        elif driver.status is not None:
+            clean_st = str(driver.status).strip().lower()
+            if clean_st == "inactive":
+                active_param = False
+                status_param = "Inactive"
+            elif clean_st == "active":
+                active_param = True
+                status_param = "Active"
+        note_param = driver.status_note.strip() if driver.status_note is not None else None
+
         cursor.execute("""
-            UPDATE drivers 
-            SET name = %s, dl_number = %s, aadhaar_number = %s, mobile_number = %s, dl_expiry_date = %s 
+            UPDATE drivers
+            SET name = %s,
+                dl_number = %s,
+                aadhaar_number = %s,
+                mobile_number = %s,
+                dl_expiry_date = %s,
+                is_active = COALESCE(%s, is_active, TRUE),
+                status = COALESCE(%s, status, 'Active'),
+                status_note = COALESCE(%s, status_note, ''),
+                status_updated_at = CASE WHEN CAST(%s AS BOOLEAN) IS NOT NULL THEN CURRENT_TIMESTAMP ELSE status_updated_at END
             WHERE driver_id = %s RETURNING driver_id;
-        """, (driver.name, driver.dl_number, driver.aadhaar_number, driver.mobile_number, driver.dl_expiry_date, driver_id))
+        """, (
+            driver.name, driver.dl_number, driver.aadhaar_number, driver.mobile_number, driver.dl_expiry_date,
+            active_param, status_param, note_param, active_param, driver_id
+        ))
         updated = cursor.fetchone()
         if not updated: raise HTTPException(status_code=404, detail="Driver not found")
+        cursor.execute("SAVEPOINT log_sp")
         try:
             cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Driver Updated", f"Modified driver {driver.name}", current_user))
+            cursor.execute("RELEASE SAVEPOINT log_sp")
         except Exception:
-            cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Driver Updated", f"Modified driver {driver.name}"))
+            cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
+            try:
+                cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Driver Updated", f"Modified driver {driver.name}"))
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
         conn.commit(); return {"status": "Success"}
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cursor.close(); conn.close()
+
+@app.patch("/drivers/{driver_id}/status")
+@app.put("/drivers/{driver_id}/status")
+def toggle_driver_active_status(driver_id: int, data: DriverStatusUpdate, request: Request):
+    """Toggle driver Active/Inactive status without deleting DL info, trips, or ledger history."""
+    current_user = get_current_user(request)
+    is_active = bool(data.is_active)
+    new_status = "Active" if is_active else "Inactive"
+    note_param = data.status_note.strip() if data.status_note is not None else None
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE drivers
+            SET is_active = %s,
+                status = %s,
+                status_note = COALESCE(%s, status_note, ''),
+                status_updated_at = CURRENT_TIMESTAMP
+            WHERE driver_id = %s
+            RETURNING *;
+        """, (is_active, new_status, note_param, driver_id))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Driver not found")
+        cols = [d[0] for d in cursor.description]
+        updated_driver = _normalize_driver_row(dict(zip(cols, row)))
+
+        detail_msg = f"Marked driver {updated_driver.get('name', driver_id)} (ID {driver_id}) as {new_status}"
+        if note_param:
+            detail_msg += f" - {note_param}"
+        cursor.execute("SAVEPOINT log_sp")
+        try:
+            cursor.execute("INSERT INTO activity_logs (action, details, username) VALUES (%s, %s, %s)", ("Driver Status Updated", detail_msg, current_user))
+            cursor.execute("RELEASE SAVEPOINT log_sp")
+        except Exception:
+            cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
+            try:
+                cursor.execute("INSERT INTO activity_logs (action, details) VALUES (%s, %s)", ("Driver Status Updated", detail_msg))
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT log_sp")
+        conn.commit()
+        return {"status": "Success", "driver": updated_driver}
+    except HTTPException:
+        conn.rollback(); raise
     except Exception as e:
         conn.rollback(); raise HTTPException(status_code=400, detail=str(e))
     finally:
         cursor.close(); conn.close()
 
 @app.get("/drivers/expiring-licenses")
-def get_expiring_licenses():
+def get_expiring_licenses(include_inactive: bool = False):
     conn = get_db_connection(); cursor = conn.cursor()
-    cursor.execute("SELECT * FROM drivers;")
-    drivers = [dict(zip([d[0] for d in cursor.description], row)) for row in cursor.fetchall()]
+    if include_inactive:
+        cursor.execute("SELECT * FROM drivers ORDER BY name ASC;")
+    else:
+        cursor.execute("""
+            SELECT * FROM drivers
+            WHERE COALESCE(is_active, TRUE) = TRUE
+              AND LOWER(COALESCE(status, 'Active')) != 'inactive'
+            ORDER BY name ASC;
+        """)
+    cols = [d[0] for d in cursor.description]
+    drivers = [_normalize_driver_row(dict(zip(cols, row))) for row in cursor.fetchall()]
     cursor.close(); conn.close()
     expiring = []
     thresh = date.today() + timedelta(days=30)
     for drv in drivers:
+        if not include_inactive and not drv.get("is_active", True):
+            continue
         if drv.get("dl_expiry_date"):
             exp_d = date.fromisoformat(str(drv["dl_expiry_date"])[:10])
             if exp_d <= thresh:
-                expiring.append({"name": drv["name"], "dl_number": drv["dl_number"], "status": "Expired" if exp_d < date.today() else "Expiring Soon"})
+                expiring.append({
+                    "driver_id": drv.get("driver_id"),
+                    "name": drv["name"],
+                    "dl_number": drv["dl_number"],
+                    "dl_expiry_date": str(drv["dl_expiry_date"])[:10],
+                    "mobile_number": drv.get("mobile_number"),
+                    "is_active": drv.get("is_active", True),
+                    "driver_status": drv.get("status", "Active"),
+                    "status": "Expired" if exp_d < date.today() else "Expiring Soon",
+                })
     return expiring
 
 @app.get("/trips/truck/{vehicle_no}")
 def get_trips_by_truck(vehicle_no: str):
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, f.freight_amount, f.adv_amt, f.balance_payment, f.total_km,
+        SELECT t.*, a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary,
+               f.freight_amount, f.adv_amt, f.balance_payment, f.total_km,
                f.loading_charge, f.holding_charge, f.gst, f.tds, f.extra_deduction,
                f.advance_details, f.amount_cleared, f.pod_received_client_date,
                f.bill_no, f.bank_account,
                f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid,
                f.driver_payment_date, f.driver_hisaab_entries
         FROM trips t 
+        LEFT JOIN assets a ON t.vehicle_number = a.vehicle_number
         LEFT JOIN trip_finances f ON t.trip_id = f.trip_id
         WHERE t.vehicle_number = %s
         ORDER BY t.trip_start_date DESC, t.trip_id DESC;
@@ -1567,7 +1809,8 @@ def get_trips_by_party(party_name: str):
 def get_trips_by_driver(driver_name: str):
     conn = get_db_connection(); cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.*, f.total_km, f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date, f.driver_hisaab_entries, f.diesel_liters_needed, f.diesel_cost, a.mileage
+        SELECT t.*, f.total_km, f.driver_advance, f.driver_remaining, f.driver_total, f.driver_paid, f.driver_payment_date, f.driver_hisaab_entries, f.diesel_liters_needed, f.diesel_cost,
+               a.driver_name, a.compensation_type, a.per_km_rate, a.mileage, a.fixed_salary
         FROM trips t 
         JOIN assets a ON t.vehicle_number = a.vehicle_number 
         LEFT JOIN trip_finances f ON t.trip_id = f.trip_id

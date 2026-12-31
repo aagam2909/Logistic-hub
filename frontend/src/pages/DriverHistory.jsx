@@ -1,10 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useLocation, Link } from 'react-router-dom';
-import { Users, Search, Plus, Phone, FileSignature, MapPin, Trash2, Edit, Printer, X, Receipt, IndianRupee, AlertCircle, CheckCircle } from 'lucide-react';
+import { Users, Search, Plus, Phone, FileSignature, MapPin, Edit, Printer, X, Receipt, IndianRupee, AlertCircle, CheckCircle, Power } from 'lucide-react';
 import { useA4Print } from '../utils/printStyles';
 
 const API_BASE = import.meta.env.VITE_API_URL;
+
+const isDriverActive = (driver) => {
+  if (!driver) return true;
+  if (driver.is_active === false) return false;
+  return String(driver.status || 'Active').trim().toLowerCase() !== 'inactive';
+};
 
 const HistoryTag = ({ completed }) => (
   <span className={`px-2 py-1 rounded text-xs font-semibold whitespace-nowrap ${completed ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>
@@ -21,10 +27,12 @@ function DriversHistory() {
   const [showReceipt, setShowReceipt] = useState(false);
   const [editingDriver, setEditingDriver] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState(location.state?.filterExpiring ? 'ACTIVE' : 'ALL');
+  const [togglingDriverId, setTogglingDriverId] = useState(null);
   
   const [filterExpiring, setFilterExpiring] = useState(location.state?.filterExpiring || false); 
   
-  const [newDriver, setNewDriver] = useState({ name: '', dl_number: '', aadhaar_number: '', mobile_number: '', dl_expiry_date: '' });
+  const [newDriver, setNewDriver] = useState({ name: '', dl_number: '', aadhaar_number: '', mobile_number: '', dl_expiry_date: '', status_note: '' });
   const [settleDates, setSettleDates] = useState({});
 
   // 🌟 State to hold the bulk hisaab entries for the receipt modal
@@ -63,7 +71,7 @@ function DriversHistory() {
 
   const resetDriverForm = () => {
     setEditingDriver(null);
-    setNewDriver({ name: '', dl_number: '', aadhaar_number: '', mobile_number: '', dl_expiry_date: '' });
+    setNewDriver({ name: '', dl_number: '', aadhaar_number: '', mobile_number: '', dl_expiry_date: '', status_note: '' });
   };
 
   const saveDriver = async () => {
@@ -74,7 +82,8 @@ function DriversHistory() {
         dl_number: newDriver.dl_number.trim(), 
         aadhaar_number: newDriver.aadhaar_number ? newDriver.aadhaar_number.trim() : null, 
         mobile_number: newDriver.mobile_number ? newDriver.mobile_number.trim() : null, 
-        dl_expiry_date: newDriver.dl_expiry_date || null 
+        dl_expiry_date: newDriver.dl_expiry_date || null,
+        status_note: newDriver.status_note ? newDriver.status_note.trim() : ''
     };
 
     try {
@@ -83,7 +92,8 @@ function DriversHistory() {
       } else {
           await axios.post(`${API_BASE}/drivers`, payload);
       }
-      await fetchDrivers(); 
+      await fetchDrivers();
+      window.dispatchEvent(new Event('jfc-drivers-updated'));
       resetDriverForm(); 
       setShowForm(false);
     } catch (err) { 
@@ -98,17 +108,35 @@ function DriversHistory() {
     setNewDriver({
       name: driver.name || '', dl_number: driver.dl_number || '', aadhaar_number: driver.aadhaar_number || '',
       mobile_number: driver.mobile_number || '', dl_expiry_date: driver.dl_expiry_date ? String(driver.dl_expiry_date).slice(0, 10) : '',
+      status_note: driver.status_note || '',
     });
     setShowForm(true);
   };
 
-  const deleteDriver = async (driver_id, e) => {
-    e.stopPropagation();
-    if(window.confirm("Delete this driver permanently?")) {
-      try {
-        await axios.delete(`${API_BASE}/drivers/${driver_id}`);
-        fetchDrivers(); if(selectedDriver?.driver_id === driver_id) setSelectedDriver(null);
-      } catch (err) { alert("Cannot delete: driver is in use."); }
+  const toggleDriverStatus = async (driver, e) => {
+    if (e) e.stopPropagation();
+    if (!driver?.driver_id || togglingDriverId === driver.driver_id) return;
+    const currentlyActive = isDriverActive(driver);
+    const nextActive = !currentlyActive;
+    setTogglingDriverId(driver.driver_id);
+    try {
+      const res = await axios.patch(`${API_BASE}/drivers/${driver.driver_id}/status`, {
+        is_active: nextActive
+      });
+      const updated = res.data?.driver || {
+        ...driver,
+        is_active: nextActive,
+        status: nextActive ? 'Active' : 'Inactive'
+      };
+      setDrivers(prev => prev.map(item => (item.driver_id === driver.driver_id ? { ...item, ...updated } : item)));
+      if (selectedDriver?.driver_id === driver.driver_id) {
+        setSelectedDriver(prev => ({ ...prev, ...updated }));
+      }
+      window.dispatchEvent(new Event('jfc-drivers-updated'));
+    } catch (err) {
+      alert(err.response?.data?.detail || "Failed to update driver status.");
+    } finally {
+      setTogglingDriverId(null);
     }
   };
 
@@ -143,11 +171,27 @@ function DriversHistory() {
       return null;
   };
 
-  let filteredDrivers = drivers.filter(d => d.name?.toLowerCase().includes(searchQuery.toLowerCase()) || d.mobile_number?.includes(searchQuery));
-  
+  const activeDriversCount = drivers.filter(d => isDriverActive(d)).length;
+  const inactiveDriversCount = drivers.length - activeDriversCount;
+
+  let filteredDrivers = drivers
+    .filter(d => d.name?.toLowerCase().includes(searchQuery.toLowerCase()) || d.mobile_number?.includes(searchQuery));
+
   if (filterExpiring) {
-      filteredDrivers = filteredDrivers.filter(d => getExpiryStatus(d.dl_expiry_date) !== null);
+      // License Expiry Alerts apply strictly to Active fleet drivers only
+      filteredDrivers = filteredDrivers.filter(d => isDriverActive(d) && getExpiryStatus(d.dl_expiry_date) !== null);
+  } else if (statusFilter === 'ACTIVE') {
+      filteredDrivers = filteredDrivers.filter(d => isDriverActive(d));
+  } else if (statusFilter === 'INACTIVE') {
+      filteredDrivers = filteredDrivers.filter(d => !isDriverActive(d));
   }
+
+  filteredDrivers = [...filteredDrivers].sort((a, b) => {
+      const aAct = isDriverActive(a) ? 1 : 0;
+      const bAct = isDriverActive(b) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+  });
 
   const unpaidTrips = history.filter(h => {
       const remaining = parseFloat(h.driver_remaining) || (parseFloat(h.total_km || 0) * 1.0);
@@ -169,17 +213,44 @@ function DriversHistory() {
           <button onClick={() => { resetDriverForm(); setShowForm(!showForm); }} className="bg-blue-600 text-white px-3 py-1.5 rounded-lg text-sm font-semibold flex items-center gap-1 hover:bg-blue-700 transition cursor-pointer"><Plus className="h-4 w-4"/> Add</button>
         </div>
 
-        <div className="flex gap-2 mb-4">
+        <div className="flex gap-2 mb-2.5">
           <div className="relative flex-1">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
             <input type="text" placeholder="Search name or phone..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full border rounded-lg p-2.5 pl-9 text-sm focus:ring-2 focus:ring-blue-100 outline-none" />
           </div>
           <button 
-             onClick={() => setFilterExpiring(!filterExpiring)}
+             onClick={() => {
+               const next = !filterExpiring;
+               setFilterExpiring(next);
+               if (next) setStatusFilter('ACTIVE');
+             }}
+             title="Show Active fleet drivers with expired or expiring DL"
              className={`px-3 py-2 rounded-lg text-sm font-bold border transition flex items-center gap-1 cursor-pointer ${filterExpiring ? 'bg-rose-50 text-rose-700 border-rose-200 shadow-sm' : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'}`}
           >
              <AlertCircle className="h-4 w-4"/> {filterExpiring ? 'Show All' : 'Alerts'}
           </button>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 mb-3 bg-gray-100 p-1 rounded-lg">
+          {[
+            { id: 'ALL', label: `All (${drivers.length})` },
+            { id: 'ACTIVE', label: `Active (${activeDriversCount})` },
+            { id: 'INACTIVE', label: `Inactive (${inactiveDriversCount})` },
+          ].map((tab) => {
+            const selected = !filterExpiring && statusFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => { setFilterExpiring(false); setStatusFilter(tab.id); }}
+                className={`py-1.5 px-2 rounded-md text-xs font-bold transition cursor-pointer ${
+                  selected ? 'bg-white text-slate-900 shadow-sm' : 'text-gray-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
 
         {showForm && (
@@ -189,6 +260,7 @@ function DriversHistory() {
                 <input placeholder="Aadhaar ID" className="w-full border p-2 rounded text-sm outline-none" value={newDriver.aadhaar_number} onChange={e => setNewDriver({...newDriver, aadhaar_number: e.target.value})} />
                 <input placeholder="Mobile Number" className="w-full border p-2 rounded text-sm outline-none" value={newDriver.mobile_number} onChange={e => setNewDriver({...newDriver, mobile_number: e.target.value})} />
                 <input type="date" className="w-full border p-2 rounded text-sm text-gray-500 outline-none" value={newDriver.dl_expiry_date} onChange={e => setNewDriver({...newDriver, dl_expiry_date: e.target.value})} />
+                <input placeholder="Status Note (e.g. On leave / Left fleet)" className="w-full border p-2 rounded text-sm outline-none" value={newDriver.status_note} onChange={e => setNewDriver({...newDriver, status_note: e.target.value})} />
                 <div className="flex gap-2 pt-2">
                   <button onClick={saveDriver} className="flex-1 bg-green-600 text-white py-1.5 rounded-lg font-bold text-sm cursor-pointer">{editingDriver ? "Update" : "Save"}</button>
                   <button onClick={() => setShowForm(false)} className="bg-gray-200 text-gray-700 px-3 py-1.5 rounded-lg text-sm font-semibold cursor-pointer">Cancel</button>
@@ -198,26 +270,48 @@ function DriversHistory() {
 
         <div className="flex-1 overflow-y-auto pr-2 space-y-2">
           {filteredDrivers.map(d => {
-            const expStatus = getExpiryStatus(d.dl_expiry_date);
+            const active = isDriverActive(d);
+            const expStatus = active ? getExpiryStatus(d.dl_expiry_date) : null;
+            const isToggling = togglingDriverId === d.driver_id;
             return (
-              <div key={d.driver_id} onClick={() => handleSelectDriver(d)} className={`cursor-pointer p-3 rounded-xl border flex items-center justify-between transition group ${selectedDriver?.driver_id === d.driver_id ? 'bg-blue-50 border-blue-200' : 'hover:bg-gray-50 border-gray-100'}`}>
-                <div className="flex items-center gap-3">
-                  <div className={`h-10 w-10 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${selectedDriver?.driver_id === d.driver_id ? 'bg-blue-200 text-blue-800' : 'bg-gray-100 text-gray-600'}`}>
+              <div key={d.driver_id} onClick={() => handleSelectDriver(d)} className={`cursor-pointer p-3 rounded-xl border flex items-center justify-between gap-2 transition group ${selectedDriver?.driver_id === d.driver_id ? 'bg-blue-50 border-blue-200' : active ? 'hover:bg-gray-50 border-gray-100' : 'bg-gray-50/70 hover:bg-gray-100/80 border-gray-200 opacity-80'}`}>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className={`h-10 w-10 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${selectedDriver?.driver_id === d.driver_id ? 'bg-blue-200 text-blue-800' : active ? 'bg-gray-100 text-gray-600' : 'bg-slate-200 text-slate-500'}`}>
                     {d.name.substring(0,2).toUpperCase()}
                   </div>
-                  <div>
-                    <div className="text-sm font-semibold text-gray-900">{d.name}</div>
+                  <div className="min-w-0">
+                    <div className={`text-sm font-semibold truncate ${active ? 'text-gray-900' : 'text-gray-600'}`}>{d.name}</div>
                     <div className="text-xs text-gray-500">{d.mobile_number || 'No phone'}</div>
-                    {expStatus && (
-                       <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold mt-1 inline-block uppercase tracking-wider ${expStatus.color}`}>
-                           {expStatus.label}
-                       </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                      {!active && (
+                        <span className="text-[9px] px-1.5 py-0.5 rounded border font-bold uppercase tracking-wider bg-slate-100 text-slate-600 border-slate-300">
+                          Inactive • Alerts Off
+                        </span>
+                      )}
+                      {expStatus && (
+                         <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold uppercase tracking-wider ${expStatus.color}`}>
+                             {expStatus.label}
+                         </span>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition">
-                  <button onClick={(e) => startEditingDriver(d, e)} className="p-1.5 text-blue-500 hover:bg-blue-100 rounded-md cursor-pointer"><Edit className="h-4 w-4"/></button>
-                  <button onClick={(e) => deleteDriver(d.driver_id, e)} className="p-1.5 text-red-500 hover:bg-red-100 rounded-md cursor-pointer"><Trash2 className="h-4 w-4"/></button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isToggling}
+                    onClick={(e) => toggleDriverStatus(d, e)}
+                    title={active ? 'Click to mark Inactive (keeps DL, trips & balance; hides license alerts)' : 'Click to mark Active'}
+                    className={`px-2 py-1 rounded-full text-[10px] font-bold border transition flex items-center gap-1 cursor-pointer ${
+                      active
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300'
+                        : 'bg-slate-200 text-slate-700 border-slate-300 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-300'
+                    } disabled:opacity-50`}
+                  >
+                    <Power className="h-3 w-3" />
+                    {isToggling ? '...' : (active ? 'Active' : 'Inactive')}
+                  </button>
+                  <button onClick={(e) => startEditingDriver(d, e)} title="Edit Driver Details" className="p-1.5 text-blue-500 hover:bg-blue-100 rounded-md cursor-pointer opacity-70 group-hover:opacity-100 transition"><Edit className="h-3.5 w-3.5"/></button>
                 </div>
               </div>
             );
@@ -230,20 +324,45 @@ function DriversHistory() {
       <div className="flex-1 overflow-y-auto space-y-6">
         {selectedDriver ? (
           <>
-            <div className="bg-white p-6 rounded-2xl shadow-sm border flex items-center justify-between gap-4">
+            <div className="bg-white p-6 rounded-2xl shadow-sm border flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
-                    <div className="h-16 w-16 bg-blue-100 rounded-full flex items-center justify-center font-bold text-2xl text-blue-700">{selectedDriver.name.substring(0, 2).toUpperCase()}</div>
+                    <div className={`h-16 w-16 rounded-full flex items-center justify-center font-bold text-2xl ${isDriverActive(selectedDriver) ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-600'}`}>
+                      {selectedDriver.name.substring(0, 2).toUpperCase()}
+                    </div>
                     <div>
-                        <h2 className="text-2xl font-bold text-gray-900">{selectedDriver.name}</h2>
-                        <p className="text-sm text-gray-500">ID: {selectedDriver.driver_id}</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-2xl font-bold text-gray-900">{selectedDriver.name}</h2>
+                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold border ${isDriverActive(selectedDriver) ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-300'}`}>
+                            {isDriverActive(selectedDriver) ? 'Active Fleet Driver' : 'Inactive (History Retained)'}
+                          </span>
+                        </div>
+                        <p className="text-sm text-gray-500 mt-0.5">
+                          ID: {selectedDriver.driver_id}
+                          {selectedDriver.status_note ? ` • Note: ${selectedDriver.status_note}` : ''}
+                        </p>
                     </div>
                 </div>
-                <button 
-                  onClick={() => setShowReceipt(true)} 
-                  className="bg-slate-900 text-white px-5 py-2.5 rounded-lg font-semibold hover:bg-slate-800 shadow-sm text-sm transition inline-flex items-center gap-2 cursor-pointer"
-                >
-                  <Receipt className="h-4 w-4"/> Bulk Hisaab Receipt
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={togglingDriverId === selectedDriver.driver_id}
+                    onClick={(e) => toggleDriverStatus(selectedDriver, e)}
+                    className={`px-4 py-2.5 rounded-lg font-semibold text-sm transition inline-flex items-center gap-2 border cursor-pointer ${
+                      isDriverActive(selectedDriver)
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-300'
+                        : 'bg-slate-800 text-white border-slate-800 hover:bg-emerald-600 hover:border-emerald-600'
+                    } disabled:opacity-50`}
+                  >
+                    <Power className="h-4 w-4" />
+                    {isDriverActive(selectedDriver) ? 'Mark Inactive' : 'Reactivate Driver'}
+                  </button>
+                  <button 
+                    onClick={() => setShowReceipt(true)} 
+                    className="bg-slate-900 text-white px-5 py-2.5 rounded-lg font-semibold hover:bg-slate-800 shadow-sm text-sm transition inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Receipt className="h-4 w-4"/> Bulk Hisaab Receipt
+                  </button>
+                </div>
             </div>
 
             <div className="bg-white rounded-2xl shadow-sm border-2 border-rose-200 overflow-hidden">
@@ -317,7 +436,16 @@ function DriversHistory() {
                         <button onClick={() => startEditingDriver(selectedDriver)} className="text-blue-600 bg-blue-50 hover:bg-blue-100 p-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer"><Edit className="h-3 w-3"/> Edit</button>
                     </div>
                     <p className="text-sm mb-1 text-gray-500">DL No: <span className="font-medium text-gray-800">{selectedDriver.dl_number || '-'}</span></p>
-                    <p className="text-xs text-green-700 font-semibold mt-2 p-1.5 inline-block rounded-md bg-green-50 border border-green-100">Expiry: {selectedDriver.dl_expiry_date ? new Date(selectedDriver.dl_expiry_date).toLocaleDateString() : 'Unknown'}</p>
+                    <p className={`text-xs font-semibold mt-2 p-1.5 inline-block rounded-md border ${
+                      !isDriverActive(selectedDriver)
+                        ? 'text-slate-600 bg-slate-100 border-slate-200'
+                        : getExpiryStatus(selectedDriver.dl_expiry_date)
+                        ? getExpiryStatus(selectedDriver.dl_expiry_date).color
+                        : 'text-green-700 bg-green-50 border-green-100'
+                    }`}>
+                      Expiry: {selectedDriver.dl_expiry_date ? new Date(selectedDriver.dl_expiry_date).toLocaleDateString() : 'Unknown'}
+                      {!isDriverActive(selectedDriver) ? ' (Alert Paused)' : ''}
+                    </p>
                 </div>
                 <div className="bg-white p-5 rounded-2xl border shadow-sm">
                     <h4 className="font-bold text-gray-800 mb-3 text-sm flex items-center gap-1.5"><MapPin className="h-4 w-4 text-gray-400" />Total Trips</h4>
